@@ -1,0 +1,9 @@
+[package]
+name = "backtest_engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["serde"] }
+csv = "1.4.0"
+serde = { version = "1.0.229", features = ["derive"] }
