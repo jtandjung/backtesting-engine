@@ -4,7 +4,7 @@ Event-driven, bar-at-a-time backtester for single stocks.
 
 ## Data conventions
 - One CSV per ticker in `data/` (gitignored), columns `ts,open,high,low,close,volume`.
-- `ts` is UTC (RFC 3339). Bars sorted ascending.
+- `ts` is a Unix timestamp in seconds (UTC). Bars strictly ascending by `ts`.
 - TODO: adjusted vs. unadjusted prices; whether `ts` marks bar start or end.
 
 ## Fill rules
