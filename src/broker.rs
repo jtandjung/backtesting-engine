@@ -17,7 +17,7 @@ pub struct BrokerConfig {
     pub slippage_rate: f64,
 }
 
-pub struct Order {
+struct Order {
     ticker: String,
     limit_price: Option<f64>, // None = market order
     amount: f64,              // fraction of either current cash or current shares held
@@ -27,7 +27,7 @@ pub struct Order {
 }
 
 impl Order {
-    pub fn new(
+    fn new(
         ticker: String,
         limit_price: Option<f64>,
         amount: f64,
@@ -45,6 +45,18 @@ impl Order {
             age: 0,
             max_age,
         }
+    }
+
+    fn fills_at(&self, price: f64) -> bool {
+        self.limit_price.is_none_or(|limit| match self.side {
+            Side::Buy => price <= limit,
+            Side::Sell => price >= limit,
+        })
+    }
+
+    fn keep_waiting(&mut self) -> bool {
+        self.age += 1;
+        self.age < self.max_age
     }
 }
 
@@ -126,83 +138,53 @@ impl Broker {
         let mut waiting: VecDeque<Order> = VecDeque::new();
 
         while let Some(mut current_order) = self.pending_orders.pop_front() {
-            let Some(bar) = bars.get(&current_order.ticker) else {
-                current_order.age += 1;
-                if current_order.age < current_order.max_age {
+            let fill_price = bars
+                .get(&current_order.ticker)
+                .map(|bar| bar.open)
+                .filter(|&open| current_order.fills_at(open));
+
+            let Some(open_price) = fill_price else {
+                if current_order.keep_waiting() {
                     waiting.push_back(current_order);
                 }
-                continue; // go to the next order
+                continue;
             };
-
-            let open_price = bar.open;
 
             match current_order.side {
                 Side::Buy => {
                     let budget = (current_order.amount * cash).min(self.current_cash);
-                    if let Some(limit_price) = current_order.limit_price {
-                        if open_price <= limit_price {
-                            let (bought_shares, total_cost) = size_buy(
-                                open_price,
-                                budget,
-                                self.commission_rate,
-                                self.slippage_rate,
-                            );
 
-                            *self.positions.entry(current_order.ticker).or_insert(0) +=
-                                bought_shares;
+                    let (bought_shares, total_cost) =
+                        size_buy(open_price, budget, self.commission_rate, self.slippage_rate);
 
-                            self.current_cash -= total_cost;
-                        } else {
-                            current_order.age += 1;
-                            if current_order.age < current_order.max_age {
-                                waiting.push_back(current_order);
-                            }
-                        }
-                    } else {
-                        let (bought_shares, total_cost) =
-                            size_buy(open_price, budget, self.commission_rate, self.slippage_rate);
-
-                        *self.positions.entry(current_order.ticker).or_insert(0) += bought_shares;
-
-                        self.current_cash -= total_cost;
+                    if bought_shares == 0 {
+                        continue;
                     }
+
+                    *self.positions.entry(current_order.ticker).or_insert(0) += bought_shares;
+
+                    self.current_cash -= total_cost;
                 }
 
                 Side::Sell => {
-                    let Some(held) = self.positions.get(&current_order.ticker).copied() else {
+                    let Some(position) = self.positions.get_mut(&current_order.ticker) else {
                         continue;
                     };
+                    let held = *position;
 
-                    if let Some(limit_price) = current_order.limit_price {
-                        if open_price >= limit_price {
-                            let shares = (current_order.amount * f64::from(held)).floor() as u32;
+                    let shares = (current_order.amount * f64::from(held)).floor() as u32;
 
-                            let total_gain = size_sell(
-                                open_price,
-                                shares,
-                                self.commission_rate,
-                                self.slippage_rate,
-                            );
+                    let total_gain =
+                        size_sell(open_price, shares, self.commission_rate, self.slippage_rate);
 
-                            *self.positions.entry(current_order.ticker).or_insert(0) -= shares;
-                            self.current_cash += total_gain;
-                            cash += total_gain;
-                        } else {
-                            current_order.age += 1;
-                            if current_order.age < current_order.max_age {
-                                waiting.push_back(current_order);
-                            }
-                        }
+                    if shares == held {
+                        self.positions.remove(&current_order.ticker);
                     } else {
-                        let shares = (current_order.amount * f64::from(held)).floor() as u32;
-
-                        let total_gain =
-                            size_sell(open_price, shares, self.commission_rate, self.slippage_rate);
-
-                        *self.positions.entry(current_order.ticker).or_insert(0) -= shares;
-                        self.current_cash += total_gain;
-                        cash += total_gain;
+                        *position -= shares;
                     }
+
+                    self.current_cash += total_gain;
+                    cash += total_gain;
                 }
             }
         }
@@ -220,4 +202,351 @@ fn size_buy(price: f64, cash: f64, commission_rate: f64, slippage_rate: f64) -> 
 fn size_sell(price: f64, shares: u32, commission_rate: f64, slippage_rate: f64) -> f64 {
     let adj_price = price * (1.0 - slippage_rate) * (1.0 - commission_rate);
     f64::from(shares) * adj_price
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+    use chrono::DateTime;
+
+    // Helpers
+    /// A bar where only open and close matter. The timestamp is ignored by the broker.
+    fn bar(open: f64, close: f64) -> Bar {
+        Bar {
+            ts: DateTime::UNIX_EPOCH,
+            open,
+            high: open.max(close),
+            low: open.min(close),
+            close,
+            volume: 1000.0,
+        }
+    }
+
+    /// One bar per ticker, with open == close.
+    fn bars(prices: &[(&str, f64)]) -> BTreeMap<String, Bar> {
+        prices
+            .iter()
+            .map(|&(ticker, price)| (ticker.to_string(), bar(price, price)))
+            .collect()
+    }
+
+    fn broker_with(cash: f64, commission_rate: f64, slippage_rate: f64) -> Broker {
+        Broker::new(BrokerConfig {
+            starting_cash: cash,
+            commission_rate,
+            slippage_rate,
+        })
+    }
+
+    fn broker(cash: f64) -> Broker {
+        broker_with(cash, 0.0, 0.0)
+    }
+
+    fn shares(broker: &Broker, ticker: &str) -> u32 {
+        broker.positions.get(ticker).copied().unwrap_or(0)
+    }
+
+    // ---- size_buy / size_sell ----
+
+    #[test]
+    fn size_buy_no_costs() {
+        let (shares, cost) = size_buy(10.5, 1000.0, 0.0, 0.0);
+        assert_eq!(shares, 95);
+        assert_abs_diff_eq!(cost, 997.5, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_buy_commission_reduces_shares() {
+        // Ignoring commission would give 100 shares costing 1010.
+        let (shares, cost) = size_buy(10.0, 1000.0, 0.01, 0.0);
+        assert_eq!(shares, 99);
+        assert_abs_diff_eq!(cost, 999.9, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_buy_slippage_reduces_shares() {
+        let (shares, cost) = size_buy(10.0, 1000.0, 0.0, 0.01);
+        assert_eq!(shares, 99);
+        assert_abs_diff_eq!(cost, 999.9, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_buy_both_costs() {
+        // 10 * 1.01 * 1.01 = 10.201 per share; 1000 / 10.201 = 98.03 -> 98 shares.
+        let (shares, cost) = size_buy(10.0, 1000.0, 0.01, 0.01);
+        assert_eq!(shares, 98);
+        assert_abs_diff_eq!(cost, 999.698, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_buy_cannot_afford_one_share() {
+        let (shares, cost) = size_buy(10.0, 9.99, 0.0, 0.0);
+        assert_eq!(shares, 0);
+        assert_abs_diff_eq!(cost, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_sell_commission_reduces_proceeds() {
+        assert_abs_diff_eq!(size_sell(10.0, 100, 0.01, 0.0), 990.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_sell_slippage_reduces_proceeds() {
+        assert_abs_diff_eq!(size_sell(10.0, 100, 0.0, 0.01), 990.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_sell_both_costs() {
+        // 10 * 0.99 * 0.99 = 9.801 per share.
+        assert_abs_diff_eq!(size_sell(10.0, 100, 0.01, 0.01), 980.1, epsilon = 1e-9);
+    }
+
+    // ---- market orders ----
+
+    #[test]
+    fn buy_then_sell_round_trip() {
+        // Same opens as the sma_crossover.csv fills: buy at 10.5, sell at 8.5.
+        let mut broker = broker(1000.0);
+
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.5)]));
+        assert_eq!(shares(&broker, "A"), 95);
+        assert_abs_diff_eq!(broker.current_cash, 2.5, epsilon = 1e-9);
+
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 8.5)]));
+        assert_eq!(shares(&broker, "A"), 0);
+        assert!(!broker.positions.contains_key("A")); // full sell removes the entry
+        assert_abs_diff_eq!(broker.current_cash, 810.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn two_buys_never_overspend() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 0.8, Side::Buy, 1);
+        broker.submit_order("B".to_string(), None, 0.8, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 80);
+        assert_eq!(shares(&broker, "B"), 20); // capped at the 200 left
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn buys_share_cash_saved_before_first_buy() {
+        // Two 0.5 buys should each get 500, not 500 then 250.
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 50);
+        assert_eq!(shares(&broker, "B"), 50);
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn sells_fill_before_buys() {
+        // Fully invested in A, then switch to B on the same bar. The buy is
+        // submitted first on purpose: the sort must still run the sell first.
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+
+        broker.submit_order("B".to_string(), None, 1.0, Side::Buy, 1);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 10.0), ("B", 20.0)]));
+
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_eq!(shares(&broker, "B"), 50);
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn partial_sell_rounds_down() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.5)])); // 95 shares
+
+        broker.submit_order("A".to_string(), None, 0.5, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 48); // sold floor(47.5) = 47
+        assert_abs_diff_eq!(broker.current_cash, 2.5 + 470.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn unaffordable_buy_does_not_block_later_orders() {
+        // A can't afford one share; B, queued after it, must still fill.
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 2000.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 0);
+        assert!(!broker.positions.contains_key("A")); // no empty entry
+        assert_eq!(shares(&broker, "B"), 50);
+        assert_abs_diff_eq!(broker.current_cash, 500.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn unaffordable_buy_does_not_drop_waiting_orders() {
+        // C has no bar today, so it goes into `waiting` before A is processed.
+        // Skipping A must not throw away what's already waiting.
+        let mut broker = broker(1000.0);
+        broker.submit_order("C".to_string(), None, 0.5, Side::Buy, 2);
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 2000.0)]));
+
+        assert_eq!(broker.pending_orders.len(), 1);
+        broker.fill_pending(&bars(&[("C", 10.0)]));
+        assert_eq!(shares(&broker, "C"), 50);
+    }
+
+    #[test]
+    fn sell_without_position_does_nothing() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_abs_diff_eq!(broker.current_cash, 1000.0, epsilon = 1e-9);
+        assert!(broker.pending_orders.is_empty());
+    }
+
+    // ---- waiting and expiry ----
+
+    #[test]
+    fn order_waits_when_ticker_has_no_bar() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 2);
+
+        broker.fill_pending(&bars(&[("B", 10.0)])); // no bar for A today
+        assert_eq!(broker.pending_orders.len(), 1);
+        assert_eq!(shares(&broker, "A"), 0);
+
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+        assert!(broker.pending_orders.is_empty());
+        assert_eq!(shares(&broker, "A"), 100);
+    }
+
+    #[test]
+    fn order_expires_after_max_age() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 2);
+
+        broker.fill_pending(&BTreeMap::new());
+        assert_eq!(broker.pending_orders.len(), 1);
+
+        broker.fill_pending(&BTreeMap::new());
+        assert!(broker.pending_orders.is_empty());
+
+        // Gone for good: a bar arriving later does not fill it.
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_abs_diff_eq!(broker.current_cash, 1000.0, epsilon = 1e-9);
+    }
+
+    // ---- limit orders ----
+
+    #[test]
+    fn limit_buy_waits_until_open_at_or_below_limit() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), Some(9.0), 1.0, Side::Buy, 2);
+
+        broker.fill_pending(&bars(&[("A", 10.0)])); // above the limit
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_eq!(broker.pending_orders.len(), 1);
+
+        broker.fill_pending(&bars(&[("A", 8.5)])); // below the limit
+        assert_eq!(shares(&broker, "A"), 117); // floor(1000 / 8.5)
+        assert_abs_diff_eq!(broker.current_cash, 1000.0 - 117.0 * 8.5, epsilon = 1e-9);
+        assert!(broker.pending_orders.is_empty());
+    }
+
+    #[test]
+    fn limit_sell_waits_until_open_at_or_above_limit() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.5)])); // 95 shares, 2.5 cash
+
+        broker.submit_order("A".to_string(), Some(12.0), 1.0, Side::Sell, 2);
+        broker.fill_pending(&bars(&[("A", 11.0)])); // below the limit
+        assert_eq!(shares(&broker, "A"), 95);
+
+        broker.fill_pending(&bars(&[("A", 12.5)])); // above the limit
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_abs_diff_eq!(broker.current_cash, 2.5 + 95.0 * 12.5, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn unfilled_limit_order_expires() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), Some(9.0), 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert!(broker.pending_orders.is_empty());
+        assert_eq!(shares(&broker, "A"), 0);
+    }
+
+    // ---- valuation ----
+
+    #[test]
+    fn balance_uses_latest_close() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+
+        let day1 = BTreeMap::from([("A".to_string(), bar(10.5, 11.0))]);
+        broker.fill_pending(&day1); // buys 95 at the open, 10.5
+        broker.update_prices(&day1); // values at the close, 11.0
+        assert_abs_diff_eq!(broker.check_balance(), 2.5 + 95.0 * 11.0, epsilon = 1e-9);
+        assert_eq!(broker.check_position("A"), (95, 95.0 * 11.0));
+    }
+
+    #[test]
+    fn balance_keeps_last_price_when_bar_missing() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        let day1 = bars(&[("A", 10.0)]);
+        broker.fill_pending(&day1);
+        broker.update_prices(&day1);
+
+        // Day 2: only B trades. A keeps its last close, 10.0.
+        broker.update_prices(&bars(&[("B", 50.0)]));
+        assert_abs_diff_eq!(broker.check_balance(), 1000.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn position_of_unheld_ticker_is_zero() {
+        let broker = broker(1000.0);
+        assert_eq!(broker.check_position("NEVER_SEEN"), (0, 0.0));
+    }
+
+    // ---- invalid inputs ----
+
+    #[test]
+    #[should_panic]
+    fn order_amount_above_one_panics() {
+        Order::new("A".to_string(), None, 1.5, Side::Buy, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn order_zero_max_age_panics() {
+        Order::new("A".to_string(), None, 1.0, Side::Buy, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn negative_limit_price_panics() {
+        Order::new("A".to_string(), Some(-1.0), 1.0, Side::Buy, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn commission_of_100_percent_panics() {
+        broker_with(1000.0, 1.0, 0.0);
+    }
 }
