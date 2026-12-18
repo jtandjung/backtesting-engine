@@ -17,10 +17,16 @@ pub struct BrokerConfig {
     pub slippage_rate: f64,
 }
 
+#[derive(Default)]
+struct Position {
+    shares: u32,
+    cost: f64,
+}
+
 struct Order {
     ticker: String,
     limit_price: Option<f64>, // None = market order
-    amount: f64,              // fraction of either current cash or current shares held
+    amount: f64, // buy: target fraction of closed-trade equity; sell: fraction of shares held
     side: Side,
     age: u32,
     max_age: u32,
@@ -65,7 +71,7 @@ pub struct Broker {
     commission_rate: f64,
     slippage_rate: f64,
     pending_orders: VecDeque<Order>,
-    positions: BTreeMap<String, u32>,
+    positions: BTreeMap<String, Position>,
     last_prices: BTreeMap<String, f64>,
 }
 
@@ -95,9 +101,10 @@ impl Broker {
     }
 
     pub fn check_position(&self, ticker: &str) -> (u32, f64) {
-        let Some(shares) = self.positions.get(ticker).copied() else {
+        let Some(position) = self.positions.get(ticker) else {
             return (0, 0.0);
         };
+        let shares = position.shares;
         let price = self
             .last_prices
             .get(ticker)
@@ -108,7 +115,7 @@ impl Broker {
     pub fn check_balance(&self) -> f64 {
         let mut total = self.current_cash;
         for (ticker, position) in &self.positions {
-            total += f64::from(*position)
+            total += f64::from(position.shares)
                 * self
                     .last_prices
                     .get(ticker)
@@ -134,7 +141,8 @@ impl Broker {
             .make_contiguous()
             .sort_by_key(|order| matches!(order.side, Side::Buy));
 
-        let mut cash = self.current_cash;
+        let total_cost: f64 = self.positions.values().map(|position| position.cost).sum();
+        let mut base = self.current_cash + total_cost;
         let mut waiting: VecDeque<Order> = VecDeque::new();
 
         while let Some(mut current_order) = self.pending_orders.pop_front() {
@@ -152,7 +160,14 @@ impl Broker {
 
             match current_order.side {
                 Side::Buy => {
-                    let budget = (current_order.amount * cash).min(self.current_cash);
+                    let held_cost = self
+                        .positions
+                        .get(&current_order.ticker)
+                        .map_or(0.0, |position| position.cost);
+
+                    let budget = (current_order.amount * base - held_cost)
+                        .max(0.0)
+                        .min(self.current_cash);
 
                     let (bought_shares, total_cost) =
                         size_buy(open_price, budget, self.commission_rate, self.slippage_rate);
@@ -161,7 +176,9 @@ impl Broker {
                         continue;
                     }
 
-                    *self.positions.entry(current_order.ticker).or_insert(0) += bought_shares;
+                    let position = self.positions.entry(current_order.ticker).or_default();
+                    position.shares += bought_shares;
+                    position.cost += total_cost;
 
                     self.current_cash -= total_cost;
                 }
@@ -170,21 +187,24 @@ impl Broker {
                     let Some(position) = self.positions.get_mut(&current_order.ticker) else {
                         continue;
                     };
-                    let held = *position;
+                    let held = position.shares;
 
                     let shares = (current_order.amount * f64::from(held)).floor() as u32;
 
                     let total_gain =
                         size_sell(open_price, shares, self.commission_rate, self.slippage_rate);
+                    let cost_removed =
+                        position.cost / f64::from(position.shares) * f64::from(shares);
 
                     if shares == held {
                         self.positions.remove(&current_order.ticker);
                     } else {
-                        *position -= shares;
+                        position.cost -= cost_removed;
+                        position.shares -= shares;
                     }
 
                     self.current_cash += total_gain;
-                    cash += total_gain;
+                    base += total_gain - cost_removed;
                 }
             }
         }
@@ -244,7 +264,10 @@ mod tests {
     }
 
     fn shares(broker: &Broker, ticker: &str) -> u32 {
-        broker.positions.get(ticker).copied().unwrap_or(0)
+        broker
+            .positions
+            .get(ticker)
+            .map_or(0, |position| position.shares)
     }
 
     // ---- size_buy / size_sell ----
@@ -403,6 +426,152 @@ mod tests {
         assert_eq!(broker.pending_orders.len(), 1);
         broker.fill_pending(&bars(&[("C", 10.0)]));
         assert_eq!(shares(&broker, "C"), 50);
+    }
+
+    // ---- closed-trade equity sizing ----
+
+    #[test]
+    fn second_buy_sized_from_closed_trade_equity() {
+        // Base = cash + cost of holdings = 6,000 + 4,000 = 10,000, so B gets
+        // 0.6 * 10,000. Sizing from cash alone would give 0.6 * 6,000 = 360 shares.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("B".to_string(), None, 0.6, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 400);
+        assert_eq!(shares(&broker, "B"), 600);
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn unrealized_gain_does_not_change_base() {
+        // A doubles while held. B's target still uses 10,000, not 14,000.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 20.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "B"), 500);
+    }
+
+    #[test]
+    fn realized_gain_grows_base() {
+        // Buy 400 A at 10 (cost 4,000), sell at 12 (+800). Base = 10,800.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 12.0)]));
+        assert_abs_diff_eq!(broker.current_cash, 10_800.0, epsilon = 1e-9);
+
+        broker.submit_order("B".to_string(), None, 0.6, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("B", 10.0)]));
+        assert_eq!(shares(&broker, "B"), 648); // 0.6 * 10,800 / 10
+    }
+
+    #[test]
+    fn realized_loss_shrinks_base() {
+        // Buy 400 A at 10 (cost 4,000), sell at 5 (-2,000). Base = 8,000.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 5.0)]));
+
+        broker.submit_order("B".to_string(), None, 0.6, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("B", 10.0)]));
+        assert_eq!(shares(&broker, "B"), 480); // 0.6 * 8,000 / 10
+    }
+
+    #[test]
+    fn sell_and_buy_same_bar_uses_realized_base() {
+        // The sell fills first, so the buy on the same bar sees the new base.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("B".to_string(), None, 0.6, Side::Buy, 1);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 12.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 0);
+        assert_eq!(shares(&broker, "B"), 648);
+    }
+
+    #[test]
+    fn buy_capped_by_cash_after_realized_loss() {
+        // A and B each take 5,000. A is sold at half price: cash 2,500,
+        // base = 2,500 + 5,000 (B's cost) = 7,500. Re-buying A at 0.5 targets
+        // 3,750, but only 2,500 cash is left.
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0), ("B", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 5.0), ("B", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 5.0), ("B", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 500); // 2,500 / 5, not 3,750 / 5 = 750
+        assert_abs_diff_eq!(broker.current_cash, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn repeat_buy_does_not_add_to_position() {
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 400);
+        assert_abs_diff_eq!(broker.current_cash, 6_000.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn buy_tops_up_to_higher_weight() {
+        let mut broker = broker(10_000.0);
+        broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        broker.submit_order("A".to_string(), None, 0.6, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 600); // 400 + (6,000 - 4,000) / 10
+    }
+
+    #[test]
+    fn partial_sell_removes_proportional_cost() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)])); // 100 shares, cost 1,000
+
+        broker.submit_order("A".to_string(), None, 0.5, Side::Sell, 1);
+        broker.fill_pending(&bars(&[("A", 12.0)]));
+
+        assert_eq!(shares(&broker, "A"), 50);
+        assert_abs_diff_eq!(broker.positions["A"].cost, 500.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn cost_includes_commission() {
+        // 1% commission: 99 shares at 10.10 each.
+        let mut broker = broker_with(1000.0, 0.01, 0.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars(&[("A", 10.0)]));
+
+        assert_eq!(shares(&broker, "A"), 99);
+        assert_abs_diff_eq!(broker.positions["A"].cost, 999.9, epsilon = 1e-9);
     }
 
     #[test]
