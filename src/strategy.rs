@@ -12,7 +12,7 @@ pub enum Action {
 }
 
 pub trait Strategy {
-    fn on_bar(&mut self, bar: &Bar, position: f64) -> Action;
+    fn on_bar(&mut self, bar: &Bar, position_val: f64) -> Action;
 }
 
 pub struct SMACrossover {
@@ -35,7 +35,7 @@ impl SMACrossover {
 }
 
 impl Strategy for SMACrossover {
-    fn on_bar(&mut self, bar: &Bar, position: f64) -> Action {
+    fn on_bar(&mut self, bar: &Bar, _position_val: f64) -> Action {
         let cur_fast_sma = self.fast_sma.update(bar);
         let cur_slow_sma = self.slow_sma.update(bar);
 
@@ -58,8 +58,8 @@ impl Strategy for SMACrossover {
         self.prev_slow_sma = cur_slow_sma;
 
         match (prev_ordering, cur_ordering) {
-            (Some(Less | Equal), Some(Greater)) if position == 0.0 => Action::Buy,
-            (Some(Greater | Equal), Some(Less)) if position > 0.0 => Action::Sell,
+            (Some(Less | Equal), Some(Greater)) => Action::Buy,
+            (Some(Greater | Equal), Some(Less)) => Action::Sell,
             _ => Action::Hold,
         }
     }
@@ -71,39 +71,40 @@ mod tests {
     use super::*;
     use crate::data::load_csv;
 
-    #[test]
-    fn sma_crossover() {
+    /// Every cross on sma_crossover.csv with SMA(2, 3): up on bars 6 and 12,
+    /// down on bar 9 (bar 11 is the fast == slow case, which is not a cross).
+    const EXPECTED: [Action; 13] = [
+        Hold, Hold, Hold, Hold, Hold, Buy, Hold, Hold, Sell, Hold, Hold, Buy, Hold,
+    ];
+
+    /// Runs a fresh SMACrossover(2, 3) over the fixture, passing `positions[i]`
+    /// on bar i, and returns the actions.
+    fn run(positions: &[f64]) -> Vec<Action> {
         let data = load_csv("tests/fixtures/sma_crossover.csv").unwrap();
-        let mut sma_crossover = SMACrossover::new(2, 3);
-        let positions = [
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        let expected = [
-            Hold, Hold, Hold, Hold, Hold, Buy, Hold, Hold, Sell, Hold, Hold, Buy, Hold,
-        ];
-        assert_eq!(data.len(), expected.len());
         assert_eq!(data.len(), positions.len());
-        for (i, ((bar, wanted), pos)) in data.iter().zip(expected).zip(positions).enumerate() {
-            let val = sma_crossover.on_bar(bar, pos);
-            assert_eq!(val, wanted, "error on bar {}", i + 1);
-        }
+        let mut strategy = SMACrossover::new(2, 3);
+        data.iter()
+            .zip(positions)
+            .map(|(bar, &position)| strategy.on_bar(bar, position))
+            .collect()
     }
 
     #[test]
-    fn sma_crossover_with_position() {
-        let data = load_csv("tests/fixtures/sma_crossover.csv").unwrap();
-        let mut sma_crossover = SMACrossover::new(2, 3);
-        let positions = [
-            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+    fn signals_every_cross() {
+        assert_eq!(run(&[0.0; 13]), EXPECTED);
+    }
+
+    #[test]
+    fn position_does_not_affect_signals() {
+        // Position is the dollar value held. The crossover reports every cross
+        // regardless; the broker decides whether there is anything to trade.
+        let flat = [0.0; 13];
+        let always_held = [1_000.0; 13];
+        let realistic = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1_050.0, 1_200.0, 1_100.0, 0.0, 0.0, 0.0, 1_250.0,
         ];
-        let expected = [
-            Hold, Hold, Hold, Hold, Hold, Hold, Hold, Hold, Sell, Hold, Hold, Buy, Hold,
-        ];
-        assert_eq!(data.len(), expected.len());
-        assert_eq!(data.len(), positions.len());
-        for (i, ((bar, wanted), pos)) in data.iter().zip(expected).zip(positions).enumerate() {
-            let val = sma_crossover.on_bar(bar, pos);
-            assert_eq!(val, wanted, "error on bar {}", i + 1);
+        for positions in [flat, always_held, realistic] {
+            assert_eq!(run(&positions), EXPECTED, "positions: {positions:?}");
         }
     }
 }

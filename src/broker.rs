@@ -11,6 +11,7 @@ pub enum Side {
     Sell,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct BrokerConfig {
     pub starting_cash: f64,
     pub commission_rate: f64,
@@ -29,7 +30,7 @@ struct Order {
     amount: f64, // buy: target fraction of closed-trade equity; sell: fraction of shares held
     side: Side,
     age: u32,
-    max_age: u32,
+    max_age: u32, // number of this ticker's bars the order may try; days without a bar don't count
 }
 
 impl Order {
@@ -40,9 +41,12 @@ impl Order {
         side: Side,
         max_age: u32,
     ) -> Self {
-        assert!(limit_price.is_none_or(|price| price > 0.0));
-        assert!(max_age > 0);
-        assert!(amount > 0.0 && amount <= 1.0);
+        assert!(
+            limit_price.is_none_or(|price| price > 0.0),
+            "price cannot be negative or 0"
+        );
+        assert!(max_age > 0, "order lifetime cannot be 0");
+        assert!(amount > 0.0 && amount <= 1.0, "order weight out of bounds");
         Self {
             ticker,
             limit_price,
@@ -77,9 +81,18 @@ pub struct Broker {
 
 impl Broker {
     pub fn new(config: BrokerConfig) -> Self {
-        assert!(config.starting_cash > 0.0);
-        assert!(config.commission_rate >= 0.0 && config.commission_rate < 1.0);
-        assert!(config.slippage_rate >= 0.0 && config.slippage_rate < 1.0);
+        assert!(
+            config.starting_cash > 0.0,
+            "starting cash cannot be negative or 0"
+        );
+        assert!(
+            config.commission_rate >= 0.0 && config.commission_rate < 1.0,
+            "commission rate out of bounds"
+        );
+        assert!(
+            config.slippage_rate >= 0.0 && config.slippage_rate < 1.0,
+            "slippage rate out of bounds"
+        );
         Self {
             current_cash: config.starting_cash,
             commission_rate: config.commission_rate,
@@ -146,17 +159,17 @@ impl Broker {
         let mut waiting: VecDeque<Order> = VecDeque::new();
 
         while let Some(mut current_order) = self.pending_orders.pop_front() {
-            let fill_price = bars
-                .get(&current_order.ticker)
-                .map(|bar| bar.open)
-                .filter(|&open| current_order.fills_at(open));
-
-            let Some(open_price) = fill_price else {
+            let Some(bar) = bars.get(&current_order.ticker) else {
+                waiting.push_back(current_order);
+                continue;
+            };
+            if !current_order.fills_at(bar.open) {
                 if current_order.keep_waiting() {
                     waiting.push_back(current_order);
                 }
                 continue;
-            };
+            }
+            let open_price = bar.open;
 
             match current_order.side {
                 Side::Buy => {
@@ -589,8 +602,9 @@ mod tests {
 
     #[test]
     fn order_waits_when_ticker_has_no_bar() {
+        // max_age 1 = one chance on the ticker's next bar, however late it comes.
         let mut broker = broker(1000.0);
-        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 2);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
 
         broker.fill_pending(&bars(&[("B", 10.0)])); // no bar for A today
         assert_eq!(broker.pending_orders.len(), 1);
@@ -602,18 +616,37 @@ mod tests {
     }
 
     #[test]
-    fn order_expires_after_max_age() {
+    fn days_without_a_bar_do_not_age_the_order() {
         let mut broker = broker(1000.0);
-        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 2);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
 
+        broker.fill_pending(&BTreeMap::new());
+        broker.fill_pending(&bars(&[("B", 10.0)]));
         broker.fill_pending(&BTreeMap::new());
         assert_eq!(broker.pending_orders.len(), 1);
 
-        broker.fill_pending(&BTreeMap::new());
+        broker.fill_pending(&bars(&[("A", 12.5)]));
+        assert_eq!(shares(&broker, "A"), 80); // 1000 / 12.5
+        assert!(broker.pending_orders.is_empty());
+    }
+
+    #[test]
+    fn order_expires_after_max_age_of_its_tickers_bars() {
+        // A limit that is never reached: each of A's bars ages the order.
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), Some(5.0), 1.0, Side::Buy, 2);
+
+        broker.fill_pending(&bars(&[("A", 10.0)])); // age 1
+        assert_eq!(broker.pending_orders.len(), 1);
+
+        broker.fill_pending(&BTreeMap::new()); // no bar: doesn't count
+        assert_eq!(broker.pending_orders.len(), 1);
+
+        broker.fill_pending(&bars(&[("A", 10.0)])); // age 2: expired
         assert!(broker.pending_orders.is_empty());
 
-        // Gone for good: a bar arriving later does not fill it.
-        broker.fill_pending(&bars(&[("A", 10.0)]));
+        // Gone for good: a bar at the limit later does not fill it.
+        broker.fill_pending(&bars(&[("A", 4.0)]));
         assert_eq!(shares(&broker, "A"), 0);
         assert_abs_diff_eq!(broker.current_cash, 1000.0, epsilon = 1e-9);
     }

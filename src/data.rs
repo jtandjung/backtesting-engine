@@ -3,6 +3,7 @@
 use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -40,6 +41,21 @@ pub fn load_csv(path: impl AsRef<Path>) -> Result<Vec<Bar>, Box<dyn std::error::
     }
 
     Ok(data)
+}
+
+pub type AlignedData = BTreeMap<DateTime<Utc>, BTreeMap<String, Bar>>;
+
+pub fn align(data: BTreeMap<String, Vec<Bar>>) -> AlignedData {
+    let mut aligned: AlignedData = BTreeMap::new();
+    for (ticker, bars) in data {
+        for bar in bars {
+            aligned
+                .entry(bar.ts)
+                .or_default()
+                .insert(ticker.clone(), bar);
+        }
+    }
+    aligned
 }
 
 #[cfg(test)]
@@ -86,5 +102,113 @@ mod tests {
             err.to_string().contains("not sorted"),
             "unexpected error: {err}"
         );
+    }
+
+    // ---- align ----
+
+    const JAN_2: i64 = 1_704_205_800; // 2024-01-02 14:30 UTC
+    const JAN_3: i64 = 1_704_292_200;
+    const JAN_4: i64 = 1_704_378_600;
+
+    fn ts(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    /// A bar whose close identifies it, so tests can check the right bar landed
+    /// under the right ticker and timestamp.
+    fn bar(secs: i64, close: f64) -> Bar {
+        Bar {
+            ts: ts(secs),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1000.0,
+        }
+    }
+
+    #[test]
+    fn align_groups_bars_by_timestamp() {
+        // MSFT has no bar on Jan 3.
+        let data = BTreeMap::from([
+            (
+                "AAPL".to_string(),
+                vec![bar(JAN_2, 100.0), bar(JAN_3, 101.0), bar(JAN_4, 102.0)],
+            ),
+            (
+                "MSFT".to_string(),
+                vec![bar(JAN_2, 200.0), bar(JAN_4, 202.0)],
+            ),
+        ]);
+        let aligned = align(data);
+
+        let days: Vec<DateTime<Utc>> = aligned.keys().copied().collect();
+        assert_eq!(days, vec![ts(JAN_2), ts(JAN_3), ts(JAN_4)]);
+
+        assert_eq!(aligned[&ts(JAN_2)].len(), 2);
+        assert_eq!(aligned[&ts(JAN_4)].len(), 2);
+
+        let jan_3 = &aligned[&ts(JAN_3)];
+        assert_eq!(jan_3.len(), 1);
+        assert!(jan_3.contains_key("AAPL"));
+        assert!(!jan_3.contains_key("MSFT"));
+    }
+
+    #[test]
+    fn align_keeps_each_bar_under_its_ticker() {
+        let data = BTreeMap::from([
+            (
+                "AAPL".to_string(),
+                vec![bar(JAN_2, 100.0), bar(JAN_3, 101.0)],
+            ),
+            (
+                "MSFT".to_string(),
+                vec![bar(JAN_2, 200.0), bar(JAN_3, 201.0)],
+            ),
+        ]);
+        let aligned = align(data);
+
+        assert_eq!(aligned[&ts(JAN_2)]["AAPL"].close, 100.0);
+        assert_eq!(aligned[&ts(JAN_2)]["MSFT"].close, 200.0);
+        assert_eq!(aligned[&ts(JAN_3)]["AAPL"].close, 101.0);
+        assert_eq!(aligned[&ts(JAN_3)]["MSFT"].close, 201.0);
+    }
+
+    #[test]
+    fn align_covers_tickers_with_different_date_ranges() {
+        // MSFT starts trading a day after AAPL; AAPL stops a day before MSFT.
+        let data = BTreeMap::from([
+            (
+                "AAPL".to_string(),
+                vec![bar(JAN_2, 100.0), bar(JAN_3, 101.0)],
+            ),
+            (
+                "MSFT".to_string(),
+                vec![bar(JAN_3, 201.0), bar(JAN_4, 202.0)],
+            ),
+        ]);
+        let aligned = align(data);
+
+        assert_eq!(aligned.len(), 3);
+        assert!(aligned[&ts(JAN_2)].keys().eq(["AAPL"].iter()));
+        assert!(aligned[&ts(JAN_3)].keys().eq(["AAPL", "MSFT"].iter()));
+        assert!(aligned[&ts(JAN_4)].keys().eq(["MSFT"].iter()));
+    }
+
+    #[test]
+    fn align_single_ticker_keeps_every_bar() {
+        let data = BTreeMap::from([(
+            "AAPL".to_string(),
+            vec![bar(JAN_2, 100.0), bar(JAN_3, 101.0), bar(JAN_4, 102.0)],
+        )]);
+        let aligned = align(data);
+
+        assert_eq!(aligned.len(), 3);
+        assert!(aligned.values().all(|bars| bars.len() == 1));
+    }
+
+    #[test]
+    fn align_empty_input_gives_empty_output() {
+        assert!(align(BTreeMap::new()).is_empty());
     }
 }
