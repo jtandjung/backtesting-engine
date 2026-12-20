@@ -8,22 +8,10 @@ use std::collections::BTreeMap;
 
 use backtest_engine::{
     broker::BrokerConfig,
-    data::{AlignedData, align, load_csv},
+    data::load_tickers,
     engine::{BacktestResult, Engine},
     strategy::{SMACrossover, Strategy},
 };
-use std::sync::Arc;
-
-fn load(dir: &str, tickers: &[&str]) -> Arc<AlignedData> {
-    let mut data = BTreeMap::new();
-    for ticker in tickers {
-        let path = format!("{dir}/{ticker}.csv");
-        let bars = load_csv(&path).unwrap();
-        data.insert(ticker.to_string(), bars);
-    }
-
-    Arc::new(align(data))
-}
 
 fn assert_curve(result: &BacktestResult, expected: &[f64], tolerance: f64) {
     assert_eq!(
@@ -42,7 +30,7 @@ fn assert_curve(result: &BacktestResult, expected: &[f64], tolerance: f64) {
 
 #[test]
 fn single_ticker_match() {
-    let data = load("tests/fixtures", &["sma_crossover"]);
+    let data = load_tickers("tests/fixtures", &["sma_crossover"]).unwrap();
 
     let config = BrokerConfig {
         starting_cash: 1000.0,
@@ -70,7 +58,7 @@ fn single_ticker_match() {
 
 fn run_two_tickers(commission_rate: f64, slippage_rate: f64) -> BacktestResult {
     let tickers = ["A", "B"];
-    let data = load("tests/fixtures/two_tickers", &tickers);
+    let data = load_tickers("tests/fixtures/two_tickers", &tickers).unwrap();
 
     let config = BrokerConfig {
         starting_cash: 10000.0,

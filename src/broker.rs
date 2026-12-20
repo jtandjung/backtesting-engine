@@ -30,7 +30,7 @@ struct Order {
     amount: f64, // buy: target fraction of closed-trade equity; sell: fraction of shares held
     side: Side,
     age: u32,
-    max_age: u32, // number of this ticker's bars the order may try; days without a bar don't count
+    max_age: u32,
 }
 
 impl Order {

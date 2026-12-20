@@ -1,10 +1,12 @@
-//! `Bar` data structure (ts, open, high, low, close, volume) and the CSV loader function.
+//! `Bar` data structure (ts, open, high, low, close, volume), the CSV loader, and
+//! `align`/`load_tickers` to combine several tickers into one timeline.
 
 use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Bar {
@@ -56,6 +58,19 @@ pub fn align(data: BTreeMap<String, Vec<Bar>>) -> AlignedData {
         }
     }
     aligned
+}
+
+pub fn load_tickers(
+    dir: &str,
+    tickers: &[&str],
+) -> Result<Arc<AlignedData>, Box<dyn std::error::Error>> {
+    let mut data = BTreeMap::new();
+    for ticker in tickers {
+        let path = format!("{dir}/{ticker}.csv");
+        let bars = load_csv(&path).map_err(|e| format!("{path}: {e}"))?;
+        data.insert(ticker.to_string(), bars);
+    }
+    Ok(Arc::new(align(data)))
 }
 
 #[cfg(test)]
@@ -210,5 +225,23 @@ mod tests {
     #[test]
     fn align_empty_input_gives_empty_output() {
         assert!(align(BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn load_tickers_aligns_fixture_files() {
+        let data = load_tickers("tests/fixtures/two_tickers", &["A", "B"]).unwrap();
+        assert_eq!(data.len(), 13);
+        let both = data.values().filter(|bars| bars.len() == 2).count();
+        assert_eq!(both, 12, "B is missing one bar");
+    }
+
+    #[test]
+    fn load_tickers_error_names_the_file() {
+        let err = load_tickers("tests/fixtures/two_tickers", &["A", "MISSING"]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("tests/fixtures/two_tickers/MISSING.csv"),
+            "unexpected error: {err}"
+        );
     }
 }
