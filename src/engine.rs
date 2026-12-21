@@ -5,7 +5,7 @@
 //! 4. each ticker's strategy decides (on_bar); orders queue for the next bar
 
 use crate::{
-    broker::{Broker, BrokerConfig, Side},
+    broker::{Broker, BrokerConfig, Side, Trade},
     data::AlignedData,
     strategy::{Action, Strategy},
 };
@@ -14,6 +14,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub struct BacktestResult {
     pub equity_curve: Vec<(DateTime<Utc>, f64)>,
+    pub trades: Vec<Trade>,
 }
 
 pub struct Engine {
@@ -73,7 +74,10 @@ impl Engine {
                     .submit_order(ticker.clone(), None, amount, side, 1);
             }
         }
-        BacktestResult { equity_curve }
+        BacktestResult {
+            equity_curve,
+            trades: self.broker.into_trades(),
+        }
     }
 }
 

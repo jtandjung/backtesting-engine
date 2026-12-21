@@ -4,8 +4,12 @@
 //! engine.rs only.
 use std::collections::{BTreeMap, VecDeque};
 
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
 use crate::data::Bar;
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub enum Side {
     Buy,
     Sell,
@@ -70,6 +74,17 @@ impl Order {
     }
 }
 
+#[derive(Serialize)]
+pub struct Trade {
+    #[serde(with = "chrono::serde::ts_seconds")]
+    pub ts: DateTime<Utc>,
+    pub ticker: String,
+    pub side: Side,
+    pub shares: u32,
+    pub price_per_share: f64,
+    pub commission: f64,
+}
+
 pub struct Broker {
     current_cash: f64,
     commission_rate: f64,
@@ -77,6 +92,7 @@ pub struct Broker {
     pending_orders: VecDeque<Order>,
     positions: BTreeMap<String, Position>,
     last_prices: BTreeMap<String, f64>,
+    trades: Vec<Trade>,
 }
 
 impl Broker {
@@ -100,6 +116,7 @@ impl Broker {
             pending_orders: VecDeque::new(),
             positions: BTreeMap::new(),
             last_prices: BTreeMap::new(),
+            trades: Vec::new(),
         }
     }
 
@@ -149,6 +166,10 @@ impl Broker {
         self.pending_orders.push_back(order);
     }
 
+    pub fn into_trades(self) -> Vec<Trade> {
+        self.trades
+    }
+
     pub fn fill_pending(&mut self, bars: &BTreeMap<String, Bar>) {
         self.pending_orders
             .make_contiguous()
@@ -182,18 +203,29 @@ impl Broker {
                         .max(0.0)
                         .min(self.current_cash);
 
-                    let (bought_shares, total_cost) =
+                    let (bought_shares, price_per_share, cost, commission) =
                         size_buy(open_price, budget, self.commission_rate, self.slippage_rate);
 
                     if bought_shares == 0 {
                         continue;
                     }
 
-                    let position = self.positions.entry(current_order.ticker).or_default();
+                    let position = self
+                        .positions
+                        .entry(current_order.ticker.clone())
+                        .or_default();
                     position.shares += bought_shares;
-                    position.cost += total_cost;
+                    position.cost += cost + commission;
 
-                    self.current_cash -= total_cost;
+                    self.current_cash -= cost + commission;
+                    self.trades.push(Trade {
+                        ts: bar.ts,
+                        ticker: current_order.ticker.clone(),
+                        side: current_order.side,
+                        shares: bought_shares,
+                        price_per_share,
+                        commission,
+                    });
                 }
 
                 Side::Sell => {
@@ -203,8 +235,11 @@ impl Broker {
                     let held = position.shares;
 
                     let shares = (current_order.amount * f64::from(held)).floor() as u32;
+                    if shares == 0 {
+                        continue;
+                    }
 
-                    let total_gain =
+                    let (price_per_share, gain, commission) =
                         size_sell(open_price, shares, self.commission_rate, self.slippage_rate);
                     let cost_removed =
                         position.cost / f64::from(position.shares) * f64::from(shares);
@@ -216,8 +251,16 @@ impl Broker {
                         position.shares -= shares;
                     }
 
-                    self.current_cash += total_gain;
-                    base += total_gain - cost_removed;
+                    self.current_cash += gain - commission;
+                    base += gain - commission - cost_removed;
+                    self.trades.push(Trade {
+                        ts: bar.ts,
+                        ticker: current_order.ticker.clone(),
+                        side: current_order.side,
+                        shares,
+                        price_per_share,
+                        commission,
+                    });
                 }
             }
         }
@@ -225,16 +268,24 @@ impl Broker {
     }
 }
 
-fn size_buy(price: f64, cash: f64, commission_rate: f64, slippage_rate: f64) -> (u32, f64) {
-    let adj_price = price * (1.0 + slippage_rate) * (1.0 + commission_rate);
-    let whole_shares = (cash / adj_price).floor() as u32;
-    let total_cost = f64::from(whole_shares) * adj_price;
-    (whole_shares, total_cost)
+fn size_buy(
+    price: f64,
+    cash: f64,
+    commission_rate: f64,
+    slippage_rate: f64,
+) -> (u32, f64, f64, f64) {
+    let adj_price = price * (1.0 + slippage_rate);
+    let whole_shares = (cash / (adj_price * (1.0 + commission_rate))).floor() as u32;
+    let cost = f64::from(whole_shares) * adj_price;
+    let commission = cost * commission_rate;
+    (whole_shares, adj_price, cost, commission)
 }
 
-fn size_sell(price: f64, shares: u32, commission_rate: f64, slippage_rate: f64) -> f64 {
-    let adj_price = price * (1.0 - slippage_rate) * (1.0 - commission_rate);
-    f64::from(shares) * adj_price
+fn size_sell(price: f64, shares: u32, commission_rate: f64, slippage_rate: f64) -> (f64, f64, f64) {
+    let adj_price = price * (1.0 - slippage_rate);
+    let gain = f64::from(shares) * adj_price;
+    let commission = gain * commission_rate;
+    (adj_price, gain, commission)
 }
 
 #[cfg(test)]
@@ -284,58 +335,88 @@ mod tests {
     }
 
     // ---- size_buy / size_sell ----
+    // size_buy -> (shares, price per share, cost before commission, commission)
+    // size_sell -> (price per share, proceeds before commission, commission)
 
     #[test]
     fn size_buy_no_costs() {
-        let (shares, cost) = size_buy(10.5, 1000.0, 0.0, 0.0);
+        let (shares, price, cost, commission) = size_buy(10.5, 1000.0, 0.0, 0.0);
         assert_eq!(shares, 95);
+        assert_abs_diff_eq!(price, 10.5, epsilon = 1e-9);
         assert_abs_diff_eq!(cost, 997.5, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 0.0, epsilon = 1e-9);
     }
 
     #[test]
     fn size_buy_commission_reduces_shares() {
-        // Ignoring commission would give 100 shares costing 1010.
-        let (shares, cost) = size_buy(10.0, 1000.0, 0.01, 0.0);
+        // Ignoring commission would give 100 shares costing 1010 in total.
+        let (shares, price, cost, commission) = size_buy(10.0, 1000.0, 0.01, 0.0);
         assert_eq!(shares, 99);
-        assert_abs_diff_eq!(cost, 999.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(price, 10.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(cost, 990.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 9.9, epsilon = 1e-9);
     }
 
     #[test]
-    fn size_buy_slippage_reduces_shares() {
-        let (shares, cost) = size_buy(10.0, 1000.0, 0.0, 0.01);
+    fn size_buy_slippage_raises_price_per_share() {
+        let (shares, price, cost, commission) = size_buy(10.0, 1000.0, 0.0, 0.01);
         assert_eq!(shares, 99);
+        assert_abs_diff_eq!(price, 10.1, epsilon = 1e-9);
         assert_abs_diff_eq!(cost, 999.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 0.0, epsilon = 1e-9);
     }
 
     #[test]
     fn size_buy_both_costs() {
-        // 10 * 1.01 * 1.01 = 10.201 per share; 1000 / 10.201 = 98.03 -> 98 shares.
-        let (shares, cost) = size_buy(10.0, 1000.0, 0.01, 0.01);
+        // 10 * 1.01 * 1.01 = 10.201 per share all-in; 1000 / 10.201 = 98.03 -> 98 shares.
+        let (shares, price, cost, commission) = size_buy(10.0, 1000.0, 0.01, 0.01);
         assert_eq!(shares, 98);
-        assert_abs_diff_eq!(cost, 999.698, epsilon = 1e-9);
+        assert_abs_diff_eq!(price, 10.1, epsilon = 1e-9);
+        assert_abs_diff_eq!(cost, 989.8, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 9.898, epsilon = 1e-9);
+        assert_abs_diff_eq!(cost + commission, 999.698, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn size_buy_never_exceeds_cash() {
+        for cash in [1.0, 99.99, 1000.0, 12345.67] {
+            let (_, _, cost, commission) = size_buy(10.0, cash, 0.01, 0.01);
+            assert!(cost + commission <= cash + 1e-9, "cash {cash}");
+        }
     }
 
     #[test]
     fn size_buy_cannot_afford_one_share() {
-        let (shares, cost) = size_buy(10.0, 9.99, 0.0, 0.0);
+        let (shares, _, cost, commission) = size_buy(10.0, 9.99, 0.0, 0.0);
         assert_eq!(shares, 0);
         assert_abs_diff_eq!(cost, 0.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 0.0, epsilon = 1e-9);
     }
 
     #[test]
-    fn size_sell_commission_reduces_proceeds() {
-        assert_abs_diff_eq!(size_sell(10.0, 100, 0.01, 0.0), 990.0, epsilon = 1e-9);
+    fn size_sell_commission_reduces_net() {
+        let (price, proceeds, commission) = size_sell(10.0, 100, 0.01, 0.0);
+        assert_abs_diff_eq!(price, 10.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(proceeds, 1000.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 10.0, epsilon = 1e-9);
     }
 
     #[test]
-    fn size_sell_slippage_reduces_proceeds() {
-        assert_abs_diff_eq!(size_sell(10.0, 100, 0.0, 0.01), 990.0, epsilon = 1e-9);
+    fn size_sell_slippage_lowers_price_per_share() {
+        let (price, proceeds, commission) = size_sell(10.0, 100, 0.0, 0.01);
+        assert_abs_diff_eq!(price, 9.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(proceeds, 990.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 0.0, epsilon = 1e-9);
     }
 
     #[test]
     fn size_sell_both_costs() {
-        // 10 * 0.99 * 0.99 = 9.801 per share.
-        assert_abs_diff_eq!(size_sell(10.0, 100, 0.01, 0.01), 980.1, epsilon = 1e-9);
+        // 10 * 0.99 = 9.9 per share; commission 1% of 990; net 10 * 0.99 * 0.99 * 100.
+        let (price, proceeds, commission) = size_sell(10.0, 100, 0.01, 0.01);
+        assert_abs_diff_eq!(price, 9.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(proceeds, 990.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(commission, 9.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(proceeds - commission, 980.1, epsilon = 1e-9);
     }
 
     // ---- market orders ----
@@ -750,5 +831,134 @@ mod tests {
     #[should_panic]
     fn commission_of_100_percent_panics() {
         broker_with(1000.0, 1.0, 0.0);
+    }
+
+    // ---- trade log ----
+
+    /// One bar per ticker at timestamp `secs`, with open == close.
+    fn bars_at(secs: i64, prices: &[(&str, f64)]) -> BTreeMap<String, Bar> {
+        let ts = DateTime::from_timestamp(secs, 0).unwrap();
+        prices
+            .iter()
+            .map(|&(ticker, price)| {
+                (
+                    ticker.to_string(),
+                    Bar {
+                        ts,
+                        ..bar(price, price)
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_trades_before_any_fill() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        assert!(broker.into_trades().is_empty());
+    }
+
+    #[test]
+    fn round_trip_records_buy_and_sell() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars_at(100, &[("A", 10.5)]));
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars_at(200, &[("A", 8.5)]));
+
+        let trades = broker.into_trades();
+        assert_eq!(trades.len(), 2);
+
+        let buy = &trades[0];
+        assert_eq!(buy.ts.timestamp(), 100);
+        assert_eq!(buy.ticker, "A");
+        assert_eq!(buy.side, Side::Buy);
+        assert_eq!(buy.shares, 95);
+        assert_abs_diff_eq!(buy.price_per_share, 10.5, epsilon = 1e-9);
+        assert_abs_diff_eq!(buy.commission, 0.0, epsilon = 1e-9);
+
+        let sell = &trades[1];
+        assert_eq!(sell.ts.timestamp(), 200);
+        assert_eq!(sell.side, Side::Sell);
+        assert_eq!(sell.shares, 95);
+        assert_abs_diff_eq!(sell.price_per_share, 8.5, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn trade_price_includes_slippage_and_commission_is_in_dollars() {
+        let mut broker = broker_with(1000.0, 0.01, 0.01);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars_at(100, &[("A", 10.0)]));
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars_at(200, &[("A", 10.0)]));
+
+        let trades = broker.into_trades();
+        assert_eq!(trades[0].shares, 98);
+        assert_abs_diff_eq!(trades[0].price_per_share, 10.1, epsilon = 1e-9);
+        assert_abs_diff_eq!(trades[0].commission, 9.898, epsilon = 1e-9);
+        assert_abs_diff_eq!(trades[1].price_per_share, 9.9, epsilon = 1e-9);
+        assert_abs_diff_eq!(trades[1].commission, 98.0 * 9.9 * 0.01, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn trades_explain_the_cash_change() {
+        // Replaying the log must reproduce the broker's cash exactly.
+        let mut broker = broker_with(1000.0, 0.001, 0.0005);
+        broker.submit_order("A".to_string(), None, 0.6, Side::Buy, 1);
+        broker.submit_order("B".to_string(), None, 0.4, Side::Buy, 1);
+        broker.fill_pending(&bars_at(100, &[("A", 10.0), ("B", 20.0)]));
+        broker.submit_order("A".to_string(), None, 0.5, Side::Sell, 1);
+        broker.fill_pending(&bars_at(200, &[("A", 12.0), ("B", 19.0)]));
+        let cash = broker.current_cash;
+
+        let replayed = broker.into_trades().iter().fold(1000.0, |cash, t| {
+            let value = f64::from(t.shares) * t.price_per_share;
+            match t.side {
+                Side::Buy => cash - value - t.commission,
+                Side::Sell => cash + value - t.commission,
+            }
+        });
+        assert_abs_diff_eq!(replayed, cash, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn skipped_orders_leave_no_trade() {
+        let mut broker = broker(5.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1); // can't afford 1 share
+        broker.submit_order("B".to_string(), None, 1.0, Side::Sell, 1); // nothing held
+        broker.submit_order("C".to_string(), None, 1.0, Side::Buy, 1); // no bar: waits
+        broker.fill_pending(&bars_at(100, &[("A", 10.0), ("B", 10.0)]));
+        assert!(broker.into_trades().is_empty());
+    }
+
+    #[test]
+    fn partial_sell_rounding_to_zero_shares_leaves_no_trade() {
+        let mut broker = broker(10.0);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
+        broker.fill_pending(&bars_at(100, &[("A", 10.0)]));
+        broker.submit_order("A".to_string(), None, 0.5, Side::Sell, 1); // 0.5 of 1 share -> 0
+        broker.fill_pending(&bars_at(200, &[("A", 10.0)]));
+
+        let trades = broker.into_trades();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].side, Side::Buy);
+    }
+
+    #[test]
+    fn sell_is_logged_before_buy_on_the_same_bar() {
+        let mut broker = broker(1000.0);
+        broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
+        broker.fill_pending(&bars_at(100, &[("A", 10.0)]));
+        broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);
+        broker.submit_order("A".to_string(), None, 1.0, Side::Sell, 1);
+        broker.fill_pending(&bars_at(200, &[("A", 10.0), ("B", 10.0)]));
+
+        let trades = broker.into_trades();
+        let order: Vec<(&str, Side)> = trades.iter().map(|t| (t.ticker.as_str(), t.side)).collect();
+        assert_eq!(
+            order,
+            [("A", Side::Buy), ("A", Side::Sell), ("B", Side::Buy)]
+        );
     }
 }

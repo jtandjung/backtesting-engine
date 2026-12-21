@@ -1,5 +1,5 @@
-//! End-to-end: run the engine on small fixtures and assert the equity curve
-//! matches a hand calculation bar by bar.
+//! End-to-end: run the engine on small fixtures and assert the trade log and
+//! equity curve match a hand calculation bar by bar.
 //! - sma_crossover.csv: one ticker, weight 1.0, no costs
 //! - two_tickers/{A,B}.csv: shared cash, a missing bar, closed-trade sizing,
 //!   with and without costs
@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use backtest_engine::{
-    broker::BrokerConfig,
+    broker::{BrokerConfig, Side},
     data::load_tickers,
     engine::{BacktestResult, Engine},
     strategy::{SMACrossover, Strategy},
@@ -24,6 +24,27 @@ fn assert_curve(result: &BacktestResult, expected: &[f64], tolerance: f64) {
             (actual - want).abs() < tolerance,
             "bar {} ({ts}): got {actual}, expected {want}",
             i + 1
+        );
+    }
+}
+
+fn assert_trades(result: &BacktestResult, expected: &[(usize, &str, Side, u32, f64)]) {
+    assert_eq!(
+        result.trades.len(),
+        expected.len(),
+        "wrong number of trades"
+    );
+    for (trade, &(bar, ticker, side, shares, price)) in result.trades.iter().zip(expected) {
+        let ts = result.equity_curve[bar - 1].0;
+        assert_eq!(
+            (trade.ts, trade.ticker.as_str(), trade.side, trade.shares),
+            (ts, ticker, side, shares),
+            "trade expected on bar {bar}"
+        );
+        assert!(
+            (trade.price_per_share - price).abs() < 1e-9,
+            "bar {bar}: price {}, expected {price}",
+            trade.price_per_share
         );
     }
 }
@@ -54,6 +75,14 @@ fn single_ticker_match() {
         842.0,
     ];
     assert_curve(&result, &expected, 1e-9);
+    assert_trades(
+        &result,
+        &[
+            (7, "sma_crossover", Side::Buy, 95, 10.5),
+            (10, "sma_crossover", Side::Sell, 95, 8.5),
+            (13, "sma_crossover", Side::Buy, 64, 12.5),
+        ],
+    );
 }
 
 fn run_two_tickers(commission_rate: f64, slippage_rate: f64) -> BacktestResult {
@@ -85,6 +114,15 @@ fn two_tickers_no_costs_match() {
         11250.0, 11500.0, 11970.0,
     ];
     assert_curve(&result, &expected, 1e-9);
+    assert_trades(
+        &result,
+        &[
+            (7, "A", Side::Buy, 500, 10.0),
+            (10, "A", Side::Sell, 500, 12.0),
+            (11, "B", Side::Buy, 250, 22.0),
+            (13, "A", Side::Buy, 440, 12.5),
+        ],
+    );
 }
 
 #[test]
@@ -107,4 +145,13 @@ fn two_tickers_with_costs_match() {
         11931.098523,
     ];
     assert_curve(&result, &expected, 1e-6);
+    assert_trades(
+        &result,
+        &[
+            (7, "A", Side::Buy, 499, 10.0 * 1.0005),
+            (10, "A", Side::Sell, 499, 12.0 * 0.9995),
+            (11, "B", Side::Buy, 249, 22.0 * 1.0005),
+            (13, "A", Side::Buy, 438, 12.5 * 1.0005),
+        ],
+    );
 }

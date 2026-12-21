@@ -6,7 +6,7 @@ use backtest_engine::{
     broker::BrokerConfig,
     data::load_tickers,
     engine::Engine,
-    metrics::write_equity,
+    metrics::{write_equity, write_trades},
     strategy::{SMACrossover, Strategy},
 };
 
@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = Engine::new(config, data, strategies_dict, weights_dict).run();
 
     std::fs::create_dir_all("results")?;
-    write_equity(File::create("results/equity.csv")?, &result)?;
+    write_equity(File::create("results/equity.csv")?, &result.equity_curve)?;
+    write_trades(File::create("results/trades.csv")?, &result.trades)?;
     Ok(())
 }
