@@ -5,6 +5,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fs::read_dir;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,16 +62,36 @@ pub fn align(data: BTreeMap<String, Vec<Bar>>) -> AlignedData {
 }
 
 pub fn load_tickers(
-    dir: &str,
+    dir: impl AsRef<Path>,
     tickers: &[&str],
 ) -> Result<Arc<AlignedData>, Box<dyn std::error::Error>> {
+    let dir = dir.as_ref();
     let mut data = BTreeMap::new();
     for ticker in tickers {
-        let path = format!("{dir}/{ticker}.csv");
-        let bars = load_csv(&path).map_err(|e| format!("{path}: {e}"))?;
+        let path = dir.join(format!("{ticker}.csv"));
+        let bars = load_csv(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         data.insert(ticker.to_string(), bars);
     }
     Ok(Arc::new(align(data)))
+}
+
+pub fn list_tickers(dir: impl AsRef<Path>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let dir = dir.as_ref();
+    let mut tickers = Vec::new();
+    for file in read_dir(dir)? {
+        let file = file?;
+        let path = file.path();
+        if path.extension().is_some_and(|ext| ext == "csv")
+            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+        {
+            tickers.push(name.to_string());
+        }
+    }
+    if tickers.is_empty() {
+        return Err(format!("no CSV files in {}", dir.display()).into());
+    }
+    tickers.sort();
+    Ok(tickers)
 }
 
 #[cfg(test)]
@@ -243,5 +264,59 @@ mod tests {
                 .contains("tests/fixtures/two_tickers/MISSING.csv"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A fresh, empty folder under the system temp dir, unique per test.
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("backtest_engine_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_tickers_returns_csv_names_sorted() {
+        assert_eq!(
+            list_tickers("tests/fixtures/two_tickers").unwrap(),
+            ["A", "B"]
+        );
+    }
+
+    #[test]
+    fn list_tickers_skips_folders_and_other_files() {
+        let dir = temp_dir("skips");
+        for file in ["MSFT.csv", "AAPL.csv", "notes.txt", "README"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        std::fs::create_dir(dir.join("sub")).unwrap();
+
+        let tickers = list_tickers(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tickers, ["AAPL", "MSFT"]);
+    }
+
+    #[test]
+    fn list_tickers_empty_folder_is_an_error() {
+        let dir = temp_dir("empty");
+        let err = list_tickers(&dir).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            err.to_string().contains("no CSV files"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn list_tickers_missing_folder_is_an_error() {
+        assert!(list_tickers("tests/fixtures/does_not_exist").is_err());
+    }
+
+    #[test]
+    fn listed_tickers_load() {
+        let tickers = list_tickers("tests/fixtures/two_tickers").unwrap();
+        let names: Vec<&str> = tickers.iter().map(String::as_str).collect();
+        let data = load_tickers("tests/fixtures/two_tickers", &names).unwrap();
+        assert_eq!(data.len(), 13);
     }
 }

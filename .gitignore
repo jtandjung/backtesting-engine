@@ -1,3 +1,4 @@
 /target
 /data/
 /results/
+__pycache__/
