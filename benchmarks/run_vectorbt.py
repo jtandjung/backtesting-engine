@@ -4,7 +4,7 @@
 # ///
 """SMA crossover in vectorbt, written in the Rust engine's output format.
 
-Usage: uv run benchmarks/run_vectorbt.py [--ticker AAPL --fast 50 --slow 100 ...]
+Usage: uv run benchmarks/run_vectorbt.py --tickers AAPL [--commission-rate 0.001 ...] sma --fast 50 --slow 100
 
 Settings that make it match the engine:
 - from_signals fills on the same bar as the signal, so signals are shifted one bar
@@ -16,18 +16,21 @@ Settings that make it match the engine:
 """
 
 import numpy as np
+import pandas as pd
 import vectorbt as vbt
 
-from common import Fill, crossover_signals, load_bars, parse_args, write_results
+from common import Case, Fill, crossover_signals, run_cli
 
 
-def main() -> None:
-    args = parse_args("vectorbt")
-    bars = load_bars(args.data, args.ticker)
+MULTI_TICKER = False
+SUPPORTS_SLIPPAGE = True
+
+
+def run(data: dict[str, pd.DataFrame], case: Case) -> tuple[list[Fill], pd.Series]:
+    bars = data[case.ticker]
     close = bars["close"]
-
-    fast = vbt.MA.run(close, args.fast).ma
-    slow = vbt.MA.run(close, args.slow).ma
+    fast = vbt.MA.run(close, case.fast).ma
+    slow = vbt.MA.run(close, case.slow).ma
     signal = crossover_signals(fast, slow)
 
     entries = (signal == 1).shift(1, fill_value=False)
@@ -40,18 +43,18 @@ def main() -> None:
         price=bars["open"],
         size=np.inf,
         size_granularity=1,
-        init_cash=args.cash,
-        fees=args.commission,
-        slippage=args.slippage,
+        init_cash=case.starting_cash,
+        fees=case.commission_rate,
+        slippage=case.slippage_rate,
         freq="1D",
     )
 
     fills = [
-        Fill(o.Timestamp, args.ticker, o.Side, int(round(o.Size)), o.Price, o.Fees)
+        Fill(o.Timestamp, case.ticker, o.Side, int(round(o.Size)), o.Price, o.Fees)
         for o in pf.orders.records_readable.itertuples()
     ]
-    write_results(args.out, fills, pf.value())
+    return fills, pf.value()
 
 
 if __name__ == "__main__":
-    main()
+    run_cli("vectorbt", run, SUPPORTS_SLIPPAGE)

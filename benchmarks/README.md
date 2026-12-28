@@ -4,27 +4,39 @@ Each runner reproduces the engine's SMA crossover in another library and writes
 `results/<library>/trades.csv` and `equity.csv` in the engine's format.
 `compare.py` diffs them against the engine's run in `results/rust`.
 
+The runners take the same arguments as the engine (`--tickers`, `--data`,
+`--out`, `--starting-cash`, `--commission-rate`, `--slippage-rate`, then the
+`sma` subcommand with `--fast`/`--slow`), with the same defaults. So one argument
+list drives every program:
+
 ```bash
-cargo run --release -- --tickers AAPL --out results/rust sma --fast 50 --slow 100
-uv run benchmarks/run_backtesting.py --ticker AAPL --fast 50 --slow 100
-uv run benchmarks/run_vectorbt.py    --ticker AAPL --fast 50 --slow 100
-uv run benchmarks/run_nautilus.py    --ticker AAPL --fast 50 --slow 100
+ARGS="--tickers AAPL sma --fast 50 --slow 100"
+cargo run --release -- --out results/rust $ARGS
+uv run benchmarks/run_backtesting.py $ARGS
+uv run benchmarks/run_vectorbt.py    $ARGS
+uv run benchmarks/run_nautilus.py    $ARGS
 uv run benchmarks/compare.py results/rust results/backtesting_py results/vectorbt results/nautilus
 ```
 
-Every run must use the same case: one ticker (weight 1.0), the same SMA periods,
-the same cash and the same costs. Always pass the SMA periods explicitly: the
-engine's `sma` defaults (30/90) differ from the runners' defaults (50/100).
+`--out` defaults to `results` for the engine and `results/<library>` for each
+runner, which is why only the engine's command sets it. `--tickers` defaults to
+every CSV in `--data`. Several tickers share one cash pool with equal weights;
+only the Nautilus runner supports that (backtesting.py is single-asset, and
+vectorbt's shared-cash sizing is mark-to-market, not closed-trade equity).
 
-Flag names still differ between the two sides:
-
-| Setting | Engine | Runners |
-|---|---|---|
-| starting cash | `--starting-cash` | `--cash` |
-| commission | `--commission-rate` | `--commission` |
-| slippage | `--slippage-rate` | `--slippage` |
-
-All runners also accept `--data` and `--out`.
+## Sweep: many cases at once
+```bash
+uv run benchmarks/sweep.py                                  # every ticker in data/, all pairs and cost cases
+uv run benchmarks/sweep.py --tickers AAPL,F --pairs 10/30,50/200 --cases none,commission
+uv run benchmarks/sweep.py --portfolios AAPL+MSFT,SPY+TLT+GLD   # shared-cash portfolios
+```
+For each ticker × SMA pair × cost case it runs the engine's release binary and
+every library that supports the case (all in one Python process), compares them
+with `compare.py`, and prints one line per case plus a summary. Cost cases:
+`none`, `commission` (0.1%), `costs` (0.1% commission + 0.05% slippage, vectorbt
+only). With `--portfolios`, each `+`-joined group is one shared-cash backtest and
+only multi-ticker runners (Nautilus) take part. Failing cases keep their folders
+in `results/sweep/` for inspection.
 
 ## Shared rules (see common.py)
 Signal on bar t's close (fast crosses slow; ties are not a cross), fill at bar
@@ -33,12 +45,14 @@ t+1's open, all cash in whole shares, sell everything, equity = cash + shares ×
 ## Known differences
 | Library | Difference | Effect |
 |---|---|---|
-| backtesting.py | No percentage slippage (`spread` works differently) | runner refuses `--slippage` |
+| backtesting.py | `spread` raises the entry price (× (1 + spread)) but exits at the raw price: one side per round trip, while the engine slips both | runner refuses `--slippage-rate` |
 | backtesting.py | Reports commission per round trip, not per fill | runner computes per-fill commission from the rate; equity still checks the real charges |
 | vectorbt | `accumulate=False`: a Buy while long is ignored; the engine tops up with leftover cash | only matters if a Buy repeats without a Sell between (ties in the SMAs) |
-| Nautilus | All of a bar's prices share one timestamp, so on_bar orders fill at the close | runner feeds each bar as an open tick and a close tick, and submits on the open tick |
+| Nautilus | All of a bar's prices share one timestamp, so on_bar orders fill at the close | runner feeds each bar as an open tick and a close tick, and submits after the open ticks |
+| Nautilus | Fills arrive just after submission, not immediately | runner submits one order at a time, sizing each after the previous fill |
+| Nautilus | No closed-trade equity sizing | runner computes the engine's budget itself (weight × (cash + cost of open positions) − cost held, capped at cash); Nautilus does execution, fees, cash and positions |
 | Nautilus | Default test equity and USD round to cents | runner uses a 16-decimal instrument and currency |
-| Nautilus | No percentage slippage (slips by whole ticks) | runner refuses `--slippage` |
+| Nautilus | Built-in fill models slip by whole ticks, not a percentage | runner refuses `--slippage-rate`; a custom `FillModel` could match it |
 
 ## Results so far (AAPL 2010-2026, SMA 50/100, $10,000)
 | Case | backtesting.py | vectorbt | Nautilus |
@@ -46,3 +60,28 @@ t+1's open, all cash in whole shares, sell everything, equity = cash + shares ×
 | No costs | 39/39 trades, equity within 2e-11 | 39/39, exact | 39/39, within 3e-11 |
 | Commission 0.1% | 39/39, within 3e-11 | 39/39, exact | 39/39, within 8e-11 |
 | Commission 0.1% + slippage 0.05% | n/a | 39/39, exact | n/a |
+
+## Sweep results (20 tickers, 2010-2026, $10,000)
+Tickers: AAPL AMD AMZN BAC F GE GLD GME INTC IWM JPM KO META MSFT NVDA QQQ SPY
+TLT TSLA XOM. SMA pairs: 5/20, 10/30, 20/50, 30/90, 50/100, 50/200. Cost cases:
+none, commission 0.1%, commission 0.1% + slippage 0.05%.
+
+| Library | Cases matched (trades and equity, rel. tolerance 1e-9) |
+|---|---|
+| backtesting.py | 240/240 |
+| vectorbt | 360/360 |
+| Nautilus | 240/240 |
+
+360 cases, 37,329 engine trades in total (13 to 291 per case); about 15 minutes.
+
+## Portfolio results (shared cash, equal weights, Nautilus)
+Portfolios: AAPL+MSFT, SPY+TLT+GLD, F+BAC+GE+AMD, TSLA+META+NVDA (late listings),
+AAPL+AMZN+JPM+XOM+KO, and all 20 tickers together. SMA pairs 5/20, 20/50,
+50/200; cost cases none and commission 0.1%.
+
+| Library | Cases matched |
+|---|---|
+| Nautilus | 36/36 (27,354 trades) |
+
+Also matches the hand-calculated two-ticker fixture (`tests/fixtures/two_tickers`,
+SMA 2/3), which includes a missing bar.

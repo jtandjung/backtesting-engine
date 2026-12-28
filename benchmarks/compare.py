@@ -62,7 +62,8 @@ def close(a: float, b: float, rel: float) -> bool:
     return abs(a - b) <= rel * max(1.0, abs(a), abs(b))
 
 
-def compare_trades(ref: list[dict], other: list[dict], rel: float) -> bool:
+def compare_trades(ref: list[dict], other: list[dict], rel: float) -> tuple[bool, list[str]]:
+    """Returns (all match, report lines)."""
     for i in range(max(len(ref), len(other))):
         a = ref[i] if i < len(ref) else None
         b = other[i] if i < len(other) else None
@@ -74,28 +75,27 @@ def compare_trades(ref: list[dict], other: list[dict], rel: float) -> bool:
             and close(a["commission"], b["commission"], rel)
         )
         if not same:
-            print(f"  trades: FIRST MISMATCH at trade #{i + 1} "
-                  f"(reference has {len(ref)}, other has {len(other)})")
+            lines = [f"trades: FIRST MISMATCH at trade #{i + 1} "
+                     f"(reference has {len(ref)}, other has {len(other)})"]
             for j in range(max(0, i - 2), min(i + 3, max(len(ref), len(other)))):
                 marker = ">>" if j == i else "  "
                 ra = ref[j] if j < len(ref) else None
                 rb = other[j] if j < len(other) else None
-                print(f"   {marker} #{j + 1:<4} ref:   {fmt(ra)}")
-                print(f"           other: {fmt(rb)}")
-            return False
-    print(f"  trades: all {len(ref)} match")
-    return True
+                lines.append(f" {marker} #{j + 1:<4} ref:   {fmt(ra)}")
+                lines.append(f"         other: {fmt(rb)}")
+            return False, lines
+    return True, [f"trades: all {len(ref)} match"]
 
 
-def compare_equity(ref: dict[int, float], other: dict[int, float], rel: float) -> bool:
+def compare_equity(ref: dict[int, float], other: dict[int, float], rel: float) -> tuple[bool, list[str]]:
+    """Returns (all match, report lines)."""
     only_ref = sorted(set(ref) - set(other))
     only_other = sorted(set(other) - set(ref))
     if only_ref or only_other:
-        print(f"  equity: timestamps differ ({len(only_ref)} only in reference, "
-              f"{len(only_other)} only in other)")
-        for ts in (only_ref[:3] + only_other[:3]):
-            print(f"     e.g. {day(ts)} ({ts})")
-        return False
+        lines = [f"equity: timestamps differ ({len(only_ref)} only in reference, "
+                 f"{len(only_other)} only in other)"]
+        lines += [f"   e.g. {day(ts)} ({ts})" for ts in only_ref[:3] + only_other[:3]]
+        return False, lines
 
     worst_ts, worst_gap, first_bad = None, 0.0, None
     for ts in sorted(ref):
@@ -107,12 +107,19 @@ def compare_equity(ref: dict[int, float], other: dict[int, float], rel: float) -
 
     if first_bad is None:
         where = f" on {day(worst_ts)}" if worst_ts is not None else ""
-        print(f"  equity: all {len(ref)} points match (largest gap {worst_gap:.3g}{where})")
-        return True
-    print(f"  equity: FIRST MISMATCH on {day(first_bad)}: "
-          f"ref {ref[first_bad]:.6f}, other {other[first_bad]:.6f}")
-    print(f"          largest gap {worst_gap:.6f} on {day(worst_ts)}")
-    return False
+        return True, [f"equity: all {len(ref)} points match (largest gap {worst_gap:.3g}{where})"]
+    return False, [
+        f"equity: FIRST MISMATCH on {day(first_bad)}: "
+        f"ref {ref[first_bad]:.6f}, other {other[first_bad]:.6f}",
+        f"        largest gap {worst_gap:.6f} on {day(worst_ts)}",
+    ]
+
+
+def compare_folders(reference: Path, other: Path, rel: float = 1e-9) -> tuple[bool, list[str]]:
+    """Compares trades and equity of two result folders. Returns (all match, report lines)."""
+    ok_t, lines_t = compare_trades(read_trades(reference), read_trades(other), rel)
+    ok_e, lines_e = compare_equity(read_equity(reference), read_equity(other), rel)
+    return ok_t and ok_e, lines_t + lines_e
 
 
 def main() -> None:
@@ -123,13 +130,13 @@ def main() -> None:
                         help="relative tolerance for prices, commissions and equity")
     args = parser.parse_args()
 
-    ref_trades, ref_equity = read_trades(args.reference), read_equity(args.reference)
     all_ok = True
     for folder in args.others:
         print(f"{folder} vs {args.reference}")
-        ok_trades = compare_trades(ref_trades, read_trades(folder), args.rel)
-        ok_equity = compare_equity(ref_equity, read_equity(folder), args.rel)
-        all_ok &= ok_trades and ok_equity
+        ok, lines = compare_folders(args.reference, folder, args.rel)
+        for line in lines:
+            print("  " + line)
+        all_ok &= ok
     sys.exit(0 if all_ok else 1)
 
 

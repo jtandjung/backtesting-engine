@@ -20,12 +20,41 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class Case:
+    """One benchmark configuration: what every program must run identically.
+    Each ticker gets weight 1 / len(tickers), like the engine's equal weights."""
+    tickers: tuple[str, ...]
+    fast: int
+    slow: int
+    starting_cash: float = 10_000.0
+    commission_rate: float = 0.0
+    slippage_rate: float = 0.0
+
+    @property
+    def ticker(self) -> str:
+        """The only ticker, for runners that support a single one."""
+        if len(self.tickers) != 1:
+            raise ValueError(f"expected one ticker, got {len(self.tickers)}")
+        return self.tickers[0]
+
+    @property
+    def weight(self) -> float:
+        return 1.0 / len(self.tickers)
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> "Case":
+        return cls(tuple(args.tickers), args.fast, args.slow, args.starting_cash,
+                   args.commission_rate, args.slippage_rate)
 
 
 @dataclass
@@ -38,17 +67,33 @@ class Fill:
     commission: float
 
 
-def parse_args(library: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=f"Run the SMA crossover benchmark in {library}.")
-    parser.add_argument("--ticker", default="AAPL")
-    parser.add_argument("--fast", type=int, default=50)
-    parser.add_argument("--slow", type=int, default=100)
-    parser.add_argument("--cash", type=float, default=10_000.0)
-    parser.add_argument("--commission", type=float, default=0.0, help="rate, e.g. 0.001")
-    parser.add_argument("--slippage", type=float, default=0.0, help="rate, e.g. 0.0005")
-    parser.add_argument("--data", type=Path, default=ROOT / "data")
-    parser.add_argument("--out", type=Path, default=ROOT / "results" / library)
+def parse_args(library: str, multi_ticker: bool = False) -> argparse.Namespace:
+    """Same flags and defaults as the Rust engine's command line, so one argument
+    list works for every program, e.g. `--tickers AAPL sma --fast 50 --slow 100`.
+    """
+    parser = argparse.ArgumentParser(description=f"Run the benchmark strategy in {library}.")
+    parser.add_argument("-d", "--data", type=Path, default=ROOT / "data",
+                        help="source data folder")
+    parser.add_argument("-o", "--out", type=Path, default=ROOT / "results" / library,
+                        help="output folder")
+    parser.add_argument("-t", "--tickers", type=lambda s: s.split(","),
+                        help="comma-separated (default: every CSV in --data)")
+    parser.add_argument("--starting-cash", type=float, default=10_000.0)
+    parser.add_argument("--commission-rate", type=float, default=0.0,
+                        help="fraction of trade value, e.g. 0.001")
+    parser.add_argument("--slippage-rate", type=float, default=0.0,
+                        help="fraction of the open price, e.g. 0.0005")
+
+    strategies = parser.add_subparsers(dest="strategy", required=True)
+    sma = strategies.add_parser("sma", help="SMA crossover strategy")
+    sma.add_argument("-f", "--fast", type=int, default=30)
+    sma.add_argument("-s", "--slow", type=int, default=90)
+
     args = parser.parse_args()
+    if not args.tickers:
+        args.tickers = sorted(p.stem for p in args.data.glob("*.csv"))
+    if not multi_ticker and len(args.tickers) != 1:
+        parser.error(f"{library} runner supports exactly one ticker")
     if not 0 < args.fast < args.slow:
         parser.error("need 0 < fast < slow")
     return args
@@ -61,6 +106,18 @@ def load_bars(data_dir: Path, ticker: str) -> pd.DataFrame:
     return df
 
 
+def cross_signal(prev_fast: float, prev_slow: float, fast: float, slow: float) -> int:
+    """One bar of crossover_signals, on plain floats: +1 Buy, -1 Sell, 0 Hold.
+    Any missing (NaN) value means Hold, as during warm-up."""
+    if any(math.isnan(x) for x in (prev_fast, prev_slow, fast, slow)):
+        return 0
+    if prev_fast <= prev_slow and fast > slow:
+        return 1
+    if prev_fast >= prev_slow and fast < slow:
+        return -1
+    return 0
+
+
 def crossover_signals(fast: pd.Series, slow: pd.Series) -> pd.Series:
     """+1 = Buy, -1 = Sell, 0 = Hold, for each bar. Same rule as SMACrossover."""
     prev_fast, prev_slow = fast.shift(1), slow.shift(1)
@@ -70,7 +127,20 @@ def crossover_signals(fast: pd.Series, slow: pd.Series) -> pd.Series:
     return buy.astype(int) - sell.astype(int)
 
 
-def write_results(out_dir: Path, fills: list[Fill], equity: pd.Series) -> None:
+def run_cli(library: str, run, supports_slippage: bool, slippage_note: str = "",
+            multi_ticker: bool = False) -> None:
+    """Command-line wrapper shared by the runners: parse flags, run, write results.
+    `run(data, case)` gets {ticker: bars} and returns (fills, equity)."""
+    args = parse_args(library, multi_ticker)
+    case = Case.from_args(args)
+    if case.slippage_rate and not supports_slippage:
+        raise SystemExit(f"{slippage_note}; run with --slippage-rate 0")
+    data = {ticker: load_bars(args.data, ticker) for ticker in case.tickers}
+    fills, equity = run(data, case)
+    write_results(args.out, fills, equity)
+
+
+def write_results(out_dir: Path, fills: list[Fill], equity: pd.Series, quiet: bool = False) -> None:
     """Writes trades.csv and equity.csv in the Rust engine's format (ts in Unix seconds)."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -89,7 +159,8 @@ def write_results(out_dir: Path, fills: list[Fill], equity: pd.Series) -> None:
         for ts, value in equity.items():
             writer.writerow([unix_seconds(ts), repr(float(value))])
 
-    print(f"{len(fills)} fills, final equity {equity.iloc[-1]:.2f} -> {out_dir}")
+    if not quiet:
+        print(f"{len(fills)} fills, final equity {equity.iloc[-1]:.2f} -> {out_dir}")
 
 
 def unix_seconds(ts: pd.Timestamp) -> int:
