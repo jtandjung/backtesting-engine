@@ -1,0 +1,9 @@
+strategy = "sma_crossover"
+tickers = ["AAPL"]
+out = "results/sma_sweep"
+
+# Every combination runs in parallel and goes to summary.csv; pairs with
+# fast >= slow are skipped.
+[sweep]
+fast = [5, 10, 20, 30, 50]
+slow = [50, 100, 150, 200]

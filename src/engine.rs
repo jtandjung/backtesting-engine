@@ -1,9 +1,5 @@
-//! The date loop. `on_start` once with every ticker, then for each date:
-//! 1. broker fills pending orders at this bar's open
-//! 2. broker updates last prices to this bar's close
-//! 3. record equity
-//! 4. the strategy decides once, seeing every ticker (on_bars); its actions
-//!    queue as orders for each ticker's next bar
+//! The date loop: `on_start` once, then per date: fill pending orders at the
+//! open, update closes, record equity, call `on_bars`, queue its actions.
 
 use crate::{
     broker::{Broker, BrokerConfig, Side, Trade},
@@ -114,8 +110,7 @@ mod tests {
         seen: Vec<Seen>,
     }
 
-    /// Test double: on each date pushes that date's pre-set actions (nothing
-    /// once they run out) and records what it was shown.
+    /// Pushes each date's scripted actions and logs what it was shown.
     struct Scripted {
         days: VecDeque<Vec<Action>>,
         log: Rc<RefCell<Log>>,
@@ -137,8 +132,7 @@ mod tests {
         }
     }
 
-    /// Returns the boxed strategy plus a handle to read its log after the
-    /// engine (which owns the strategy) has run.
+    /// The boxed strategy plus a handle to its log, readable after the run.
     fn scripted(days: Vec<Vec<Action>>) -> (Box<dyn Strategy>, Rc<RefCell<Log>>) {
         let log = Rc::new(RefCell::new(Log::default()));
         let strategy = Scripted {
@@ -199,8 +193,7 @@ mod tests {
             .collect()
     }
 
-    /// Four days of one ticker. The open differs from the previous close on
-    /// days 2 and 3, so filling at the wrong price changes the equity.
+    /// One ticker, 4 days; opens differ from prior closes so wrong fill prices show.
     fn four_days() -> Vec<Bar> {
         vec![
             bar(0, 10.0, 10.0),
@@ -293,7 +286,6 @@ mod tests {
     fn each_buy_uses_its_own_weight() {
         // A at 0.4, B at 0.6, both bought at 10 on day 1: 40 A + 60 B, cash 0.
         // Day 1 closes A at 10 and B at 20: 400 + 1200 = 1600.
-        // (Swapped weights would give 600 + 800 = 1400.)
         let a = vec![bar(0, 10.0, 10.0), bar(1, 10.0, 10.0)];
         let b = vec![bar(0, 10.0, 10.0), bar(1, 10.0, 20.0)];
         let (strategy, _) = scripted(vec![vec![buy("A", 0.4), buy("B", 0.6)]]);
@@ -316,8 +308,7 @@ mod tests {
 
     #[test]
     fn sells_fill_before_buys_whatever_the_push_order() {
-        // Day 1 pushes Buy B before Sell A. Sell A fills first on day 2, so
-        // its proceeds pay for B.
+        // Buy B pushed before Sell A; the sell fills first and pays for B.
         let a = vec![bar(0, 10.0, 10.0), bar(1, 10.0, 10.0), bar(2, 10.0, 10.0)];
         let b = vec![bar(0, 20.0, 20.0), bar(1, 20.0, 20.0), bar(2, 20.0, 20.0)];
         let (strategy, _) = scripted(vec![vec![buy("A", 1.0)], vec![buy("B", 1.0), sell("A")]]);

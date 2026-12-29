@@ -1,5 +1,4 @@
-//! SMA crossover: buy when the fast SMA crosses above the slow SMA, sell when
-//! it crosses below.
+//! Buy when the fast SMA crosses above the slow one, sell when it crosses below.
 
 use serde::Deserialize;
 
@@ -221,8 +220,7 @@ mod tests {
 
     #[test]
     fn tickers_are_tracked_independently_in_ticker_order() {
-        // Same prices for both: same signals on the same bars, A before B,
-        // each at half weight.
+        // Same prices: same signals, A before B, half weight each.
         let mut strategy = SMACrossover::new(params(2, 3)).unwrap();
         let data = aligned(vec![("B", fixture()), ("A", fixture())]);
         let got = run(&mut strategy, &["A", "B"], &data);
@@ -250,8 +248,7 @@ mod tests {
 
     #[test]
     fn late_ticker_warms_up_from_its_own_first_bar() {
-        // B has the fixture's prices but starts on the fixture's 4th date, so
-        // its signals (own bars 6 and 9) land 3 dates later: dates 9 and 12.
+        // B starts 3 dates late, so its signals (own bars 6, 9) land on dates 9, 12.
         let mut strategy = SMACrossover::new(params(2, 3)).unwrap();
         let dates = fixture();
         let b: Vec<Bar> = fixture()

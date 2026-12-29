@@ -4,7 +4,7 @@ Every runner reads data/{TICKER}.csv, runs the same SMA crossover as the Rust
 engine, and writes results/<library>/trades.csv and equity.csv in the engine's
 format, so compare.py can diff them against the engine's output.
 
-Rules every runner must reproduce (see CLAUDE.md, src/strategy.rs, src/broker.rs):
+Rules every runner must reproduce (see CLAUDE.md, src/strategies/sma_crossover.rs, src/broker.rs):
 - Signals on bar t's close: Buy when the fast SMA crosses above the slow one
   (prev fast <= prev slow and now fast > slow), Sell when it crosses below
   (prev fast >= prev slow and now fast < slow). Both SMAs must be warmed up on

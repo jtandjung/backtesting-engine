@@ -1,5 +1,4 @@
-//! Runs the built binary end to end: a TOML config (plus flag overrides) in,
-//! results/*.csv out. Uses the hand-checked two_tickers fixture.
+//! The binary end to end: TOML config and flags in, CSVs out (two_tickers fixture).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -70,7 +69,7 @@ fn config_run_writes_the_known_answer() {
 
 #[test]
 fn flags_override_the_config() {
-    // --tickers A alone and a different --out; A by itself is all-in at weight 1.
+    // --tickers A (all-in at weight 1) and another --out.
     let dir = temp_dir("override");
     let other_out = dir.join("other");
     let output = run(
@@ -93,7 +92,7 @@ fn flags_override_the_config() {
 
 #[test]
 fn param_flag_overrides_the_config() {
-    // fast=3 slow=3 is invalid, so the error proves the flag reached the strategy.
+    // fast=3 slow=3 is invalid, so the error proves the flag got through.
     let dir = temp_dir("param");
     let output = run(
         &dir,
@@ -129,6 +128,56 @@ fn unknown_strategy_is_an_error() {
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("unknown strategy 'nope'"),
+        "{}",
+        stderr(&output)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn sweep_config(out: &Path, fast: &str, slow: &str) -> String {
+    format!(
+        "strategy = \"sma_crossover\"\ndata = \"tests/fixtures/two_tickers\"\nout = \"{}\"\n\
+         [sweep]\nfast = {fast}\nslow = {slow}\n",
+        out.display()
+    )
+}
+
+#[test]
+fn sweep_writes_one_row_per_valid_combination() {
+    let dir = temp_dir("sweep");
+    let out = dir.join("results");
+    let output = run(&dir, &sweep_config(&out, "[2, 3]", "[3]"), &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("skipped 3 3: fast (3)"),
+        "{}",
+        stderr(&output)
+    );
+
+    let summary = std::fs::read_to_string(out.join("summary.csv")).unwrap();
+    let lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(
+        lines[0],
+        "fast,slow,total_return,cagr,volatility,sharpe,max_drawdown"
+    );
+    assert_eq!(lines.len(), 2, "{summary}");
+    // 10000 -> 11970, as in the known answer.
+    let total_return: f64 = lines[1].split(',').nth(2).unwrap().parse().unwrap();
+    assert!(
+        lines[1].starts_with("2,3,") && (total_return - 0.197).abs() < 1e-9,
+        "{summary}"
+    );
+    assert!(!out.join("trades.csv").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sweep_where_every_combination_fails_is_an_error() {
+    let dir = temp_dir("sweepfail");
+    let output = run(&dir, &sweep_config(&dir.join("results"), "[5]", "[3]"), &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("every parameter combination failed"),
         "{}",
         stderr(&output)
     );

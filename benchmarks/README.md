@@ -1,4 +1,4 @@
-# Correctness benchmarks
+# Benchmarks: correctness and speed
 
 Each runner reproduces the engine's SMA crossover in another library and writes
 `results/<library>/trades.csv` and `equity.csv` in the engine's format.
@@ -85,3 +85,30 @@ AAPL+AMZN+JPM+XOM+KO, and all 20 tickers together. SMA pairs 5/20, 20/50,
 
 Also matches the hand-calculated two-ticker fixture (`tests/fixtures/two_tickers`,
 SMA 2/3), which includes a missing bar.
+
+## Speed
+```bash
+cargo bench --bench engine          # engine in-process: load, one backtest, 484-run sweep
+cargo build --release && uv run benchmarks/speed.py
+```
+Same work everywhere: AAPL daily (4,267 bars), SMA crossover, no costs, all-in.
+The sweep is fast 5..100 step 5 × slow 50..300 step 10 with fast < slow (484
+runs). `speed.py` first checks that all 484 final equities from backtesting.py
+and vectorbt match the engine, then times. backtesting.py loops over the runs;
+vectorbt runs them as 484 columns of one call (its intended use, single thread,
+Numba warmed up). Every program builds the full equity curve of every run.
+
+Results on an 8-thread laptop (WSL2), medians, data already loaded unless noted:
+
+| | one backtest | 484-run sweep |
+|---|---|---|
+| backtesting.py | ~50–75 ms | ~25 s |
+| vectorbt | ~55–80 ms (mostly pandas overhead) | ~0.7 s (simulation ~0.35 s, wrapping equity curves into pandas the rest) |
+| engine, 1 thread | 0.39 ms | 0.19 s |
+| engine, all cores | – | 0.07 s |
+| engine binary end to end (start, load, run, summary.csv) | – | 0.22 s (1 thread), 0.07 s (all cores) |
+
+Loading AAPL: engine 5 ms, pandas 3 ms. The engine's loader parses into `Bar`s
+and aligns dates, so it isn't the bottleneck; parquet is a later option.
+Sweep speedup on 8 threads is ~3–4× (4 physical cores plus hyperthreads; each
+run is short, so thread start-up and memory bandwidth limit it).

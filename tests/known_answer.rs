@@ -1,8 +1,6 @@
-//! End-to-end: run the engine on small fixtures and assert the trade log and
-//! equity curve match a hand calculation bar by bar.
-//! - sma_crossover.csv: one ticker (equal weight = 1.0), no costs
-//! - two_tickers/{A,B}.csv: shared cash, a missing bar, closed-trade sizing,
-//!   with and without costs
+//! Trade log and equity vs a hand calculation, bar by bar:
+//! - sma_crossover.csv: one ticker, no costs
+//! - two_tickers/: shared cash, a missing bar, closed-trade sizing, costs
 
 use std::collections::BTreeMap;
 

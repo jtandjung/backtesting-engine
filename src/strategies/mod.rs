@@ -1,8 +1,5 @@
-//! The strategy interface (`Strategy`, `Action`, `Context`) and the list of
-//! strategy files. Each strategy lives in its own file in this folder;
-//! shared indicators live in `indicators/`.
-//! To add strategies, write in pub mod {new_strategy} and copy paste the
-//! match arm in fn build
+//! `Strategy`, `Action`, `Context`, and the list of strategy files.
+//! To add one: `pub mod <name>;` and a match arm in `build`.
 
 pub mod indicators;
 pub mod sma_crossover;
@@ -91,8 +88,7 @@ mod tests {
 
     #[test]
     fn params_reach_the_strategy() {
-        // fast >= slow is rejected by SMACrossover::new, so this error proves
-        // the values were passed through (the defaults 30/90 are valid).
+        // fast >= slow is rejected, so the error proves the values got through.
         assert!(build("sma_crossover", params("fast = 50\nslow = 20")).is_err());
     }
 

@@ -1,16 +1,17 @@
 # backtest_engine
 
 Event-driven, bar-at-a-time backtester in Rust for stocks you choose. Several
-tickers can share one cash pool. Trade logs and equity curves are checked
-against backtesting.py, vectorbt and NautilusTrader (see
-[benchmarks/README.md](benchmarks/README.md)).
+tickers can share one cash pool, and parameter sweeps run in parallel. Trade
+logs and equity curves are checked against backtesting.py, vectorbt and
+NautilusTrader; a 484-run sweep takes 0.07 s (vectorbt ~0.7 s, backtesting.py
+~25 s). See [benchmarks/README.md](benchmarks/README.md).
 
 ## Quick start
     uv run analysis/fetch_data.py AAPL MSFT          # daily bars into data/
     cargo test
     cargo run --release -- --config configs/sma_aapl.toml
 
-Results go to the config's `out` folder: `equity.csv` and `trades.csv`.
+Results go to the config's `out` folder (see [Output](#output)).
 
 ## Running a backtest
 Every run needs a TOML config; command-line flags override it.
@@ -21,6 +22,7 @@ strategy = "sma_crossover"          # a file in src/strategies/
 tickers = ["AAPL", "MSFT", "SPY"]   # leave out = every CSV in data/
 data = "data"                       # default "data"
 out = "results/sma_portfolio"       # default "results"
+periods_per_year = 252              # bars per year for annualizing; default 252 (US hourly: 1638)
 
 [broker]                            # each key optional
 starting_cash = 10000               # default 10000
@@ -43,6 +45,25 @@ weights = { AAPL = 0.4, MSFT = 0.4, SPY = 0.2 }   # optional; equal weights if l
 
 Unknown keys and parameters are errors, so typos don't pass silently. When
 running through cargo, `--` separates cargo's own flags from the engine's.
+
+## Parameter sweeps
+Add a `[sweep]` table of lists; every combination runs (in parallel), each on
+top of `[params]`:
+
+```toml
+# configs/sma_sweep.toml
+strategy = "sma_crossover"
+tickers = ["AAPL"]
+out = "results/sma_sweep"
+
+[sweep]
+fast = [5, 10, 20, 30, 50]
+slow = [50, 100, 150, 200]
+```
+
+This writes `summary.csv` (one row per combination) instead of the single-run
+files. Combinations the strategy rejects (here fast ≥ slow) are skipped with a
+message on stderr.
 
 ## Adding a strategy or indicator
 - Strategy: copy `src/strategies/template.rs.txt` to `src/strategies/<name>.rs`,
@@ -91,9 +112,19 @@ chooses its own weights.
   close.
 
 ## Output
-- `results/equity.csv`: `ts,equity`, one row per date.
-- `results/trades.csv`: `ts,ticker,side,shares,price_per_share,commission`,
-  one row per fill. `price_per_share` includes slippage; `commission` is in dollars.
+Single run:
+- `equity.csv`: `ts,equity`, one row per date.
+- `trades.csv`: `ts,ticker,side,shares,price_per_share,commission`, one row
+  per fill. `price_per_share` includes slippage; `commission` is in dollars.
+- `metrics.csv`: `total_return,cagr,volatility,sharpe,max_drawdown`, one row.
+
+Sweep: `summary.csv`, the swept parameters then the same metrics, one row per
+combination.
+
+Metrics are fractions (0.25 = 25%), from the mark-to-market equity curve:
+volatility is the sample std of per-bar returns × √`periods_per_year`; Sharpe
+uses a risk-free rate of 0 (NaN if equity never moves); max drawdown is the
+largest fall from a peak.
 
 ## Layout
     src/
@@ -102,10 +133,12 @@ chooses its own weights.
       data.rs        Bar, CSV loading, aligning tickers by timestamp
       broker.rs      cash, positions, sizing, costs, next-bar fills, trade log
       engine.rs      the date loop
-      metrics.rs     writing equity and trade CSVs
+      metrics.rs     metrics; writing equity, trades, metrics, summary CSVs
       strategies/    Strategy trait, build(), one file per strategy, template
         indicators/  Indicator trait, one file per indicator
     configs/         saved runs
     tests/           known-answer and end-to-end tests on hand-checked fixtures
-    benchmarks/      runners for backtesting.py, vectorbt, Nautilus; compare.py; sweep.py
+    benches/         criterion speed benchmark (cargo bench)
+    benchmarks/      runners for backtesting.py, vectorbt, Nautilus; compare.py;
+                     sweep.py (correctness); speed.py (speed)
     analysis/        fetch_data.py (plot_results.py not written yet)

@@ -1,7 +1,5 @@
-//! Cash, position, sizing, commissions/slippage, and next-bar fills.
-//!
-//! The "decide on bar t, fill at bar t+1's open" rule lives here and in
-//! engine.rs only.
+//! Cash, positions, sizing, costs, next-bar fills, trade log.
+//! The "decide at t, fill at t+1's open" rule lives only here and in engine.rs.
 use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Utc};
@@ -42,7 +40,7 @@ struct Position {
 struct Order {
     ticker: String,
     limit_price: Option<f64>, // None = market order
-    amount: f64, // buy: target fraction of closed-trade equity; sell: fraction of shares held
+    amount: f64,              // buy: weight; sell: fraction of shares held
     side: Side,
     age: u32,
     max_age: u32,
@@ -309,8 +307,7 @@ mod tests {
     use approx::assert_abs_diff_eq;
     use chrono::DateTime;
 
-    // Helpers
-    /// A bar where only open and close matter. The timestamp is ignored by the broker.
+    /// A bar where only open and close matter.
     fn bar(open: f64, close: f64) -> Bar {
         Bar {
             ts: DateTime::UNIX_EPOCH,
@@ -480,8 +477,7 @@ mod tests {
 
     #[test]
     fn sells_fill_before_buys() {
-        // Fully invested in A, then switch to B on the same bar. The buy is
-        // submitted first on purpose: the sort must still run the sell first.
+        // All in A, then switch to B; the buy is submitted first, the sell must still fill first.
         let mut broker = broker(1000.0);
         broker.submit_order("A".to_string(), None, 1.0, Side::Buy, 1);
         broker.fill_pending(&bars(&[("A", 10.0)]));
@@ -525,8 +521,7 @@ mod tests {
 
     #[test]
     fn unaffordable_buy_does_not_drop_waiting_orders() {
-        // C has no bar today, so it goes into `waiting` before A is processed.
-        // Skipping A must not throw away what's already waiting.
+        // C (no bar) waits before A is skipped; skipping A must keep C waiting.
         let mut broker = broker(1000.0);
         broker.submit_order("C".to_string(), None, 0.5, Side::Buy, 2);
         broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
@@ -541,8 +536,7 @@ mod tests {
 
     #[test]
     fn second_buy_sized_from_closed_trade_equity() {
-        // Base = cash + cost of holdings = 6,000 + 4,000 = 10,000, so B gets
-        // 0.6 * 10,000. Sizing from cash alone would give 0.6 * 6,000 = 360 shares.
+        // Base = 6,000 cash + 4,000 cost = 10,000, so B gets 0.6 * 10,000 (not 0.6 * 6,000).
         let mut broker = broker(10_000.0);
         broker.submit_order("A".to_string(), None, 0.4, Side::Buy, 1);
         broker.fill_pending(&bars(&[("A", 10.0)]));
@@ -616,9 +610,8 @@ mod tests {
 
     #[test]
     fn buy_capped_by_cash_after_realized_loss() {
-        // A and B each take 5,000. A is sold at half price: cash 2,500,
-        // base = 2,500 + 5,000 (B's cost) = 7,500. Re-buying A at 0.5 targets
-        // 3,750, but only 2,500 cash is left.
+        // A sold at half price: cash 2,500, base 2,500 + 5,000 = 7,500.
+        // Re-buying A at 0.5 targets 3,750, but only 2,500 cash is left.
         let mut broker = broker(10_000.0);
         broker.submit_order("A".to_string(), None, 0.5, Side::Buy, 1);
         broker.submit_order("B".to_string(), None, 0.5, Side::Buy, 1);

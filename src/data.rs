@@ -1,5 +1,4 @@
-//! `Bar` data structure (ts, open, high, low, close, volume), the CSV loader, and
-//! `align`/`load_tickers` to combine several tickers into one timeline.
+//! `Bar`, CSV loading, and aligning tickers into one timeline.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -159,8 +158,7 @@ mod tests {
         DateTime::from_timestamp(secs, 0).unwrap()
     }
 
-    /// A bar whose close identifies it, so tests can check the right bar landed
-    /// under the right ticker and timestamp.
+    /// A bar identified by its close.
     fn bar(secs: i64, close: f64) -> Bar {
         Bar {
             ts: ts(secs),

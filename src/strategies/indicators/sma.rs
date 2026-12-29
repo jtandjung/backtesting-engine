@@ -90,8 +90,7 @@ mod tests {
 
     #[test]
     fn uneven_prices() {
-        // On a straight line the average is just the middle value, which can
-        // hide a wrong window; here it isn't.
+        // Not a straight line, so a wrong window changes the average.
         let got = run(3, &[1.0, 2.0, 10.0, 4.0, 4.0]);
         assert_values(
             &got,
@@ -112,8 +111,7 @@ mod tests {
 
     #[test]
     fn running_sum_matches_recomputing_over_a_long_series() {
-        // The running sum adds and subtracts every price, so rounding error
-        // could build up. Compare against summing each window from scratch.
+        // Rounding in the running sum must not build up vs summing each window.
         let closes: Vec<f64> = (0..20_000)
             .map(|i| 100.0 + 50.0 * ((i as f64) * 0.37).sin() + (i % 7) as f64 * 0.013)
             .collect();

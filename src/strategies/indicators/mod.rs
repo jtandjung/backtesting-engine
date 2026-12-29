@@ -1,5 +1,4 @@
-//! The indicator interface and the list of indicator files. Indicators are
-//! shared parts any strategy can use.
+//! The `Indicator` trait and the list of indicator files, shared by all strategies.
 
 pub mod sma;
 

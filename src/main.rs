@@ -1,20 +1,21 @@
-//! General runner: picks a strategy by name, loads data, runs the engine and
-//! writes results. It never needs to change when strategies are added.
+//! General runner: config → strategy → engine (or a parallel sweep) → CSVs.
 
 use std::{
     fs::{File, create_dir_all},
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
 };
 
 use backtest_engine::{
     config::RunConfig,
     data::{list_tickers, load_tickers},
     engine::Engine,
-    metrics::{write_equity, write_trades},
+    metrics::{Metrics, swept_values, write_equity, write_metrics, write_summary, write_trades},
     strategies,
 };
 use clap::Parser;
+use rayon::prelude::*;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about=None)]
@@ -27,7 +28,7 @@ struct Args {
     #[arg(short, long)]
     out: Option<PathBuf>,
 
-    /// Tickers to run backtest on (defaults to every CSV in data folder)
+    /// Tickers (default: every CSV in the data folder)
     #[arg(short, long, value_delimiter = ',')]
     tickers: Option<Vec<String>>,
 
@@ -35,7 +36,7 @@ struct Args {
     #[arg(short, long)]
     config: PathBuf,
 
-    /// Strategy name (same as file name in strategies folder)
+    /// Strategy name (its file in src/strategies/)
     #[arg(short, long)]
     strategy: Option<String>,
 
@@ -77,20 +78,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => list_tickers(&config.data)?,
     };
 
-    let strategy = strategies::build(&config.strategy, config.params.clone())?;
-
     let names: Vec<&str> = tickers.iter().map(String::as_str).collect();
     let data = load_tickers(&config.data, &names)?;
 
-    let result = Engine::new(config.broker, data, strategy).run();
+    if config.sweep.is_empty() {
+        let strategy = strategies::build(&config.strategy, config.params.clone())?;
+        let result = Engine::new(config.broker, data, strategy).run();
 
-    create_dir_all(&config.out)?;
-    write_equity(
-        File::create(config.out.join("equity.csv"))?,
-        &result.equity_curve,
-    )?;
-    write_trades(File::create(config.out.join("trades.csv"))?, &result.trades)?;
-    Ok(())
+        create_dir_all(&config.out)?;
+        write_equity(
+            File::create(config.out.join("equity.csv"))?,
+            &result.equity_curve,
+        )?;
+        write_trades(File::create(config.out.join("trades.csv"))?, &result.trades)?;
+        if let Some(metrics) = Metrics::from_curve(&result.equity_curve, config.periods_per_year) {
+            write_metrics(File::create(config.out.join("metrics.csv"))?, &metrics)?;
+        }
+        Ok(())
+    } else {
+        let sets = config.sweep_sets();
+        if sets.is_empty() {
+            return Err("no sweep parameters".into());
+        }
+
+        let results: Vec<Result<Metrics, String>> = sets
+            .par_iter()
+            .map(|params| {
+                let strategy = strategies::build(&config.strategy, params.clone())?;
+                let result = Engine::new(config.broker, Arc::clone(&data), strategy).run();
+                Metrics::from_curve(&result.equity_curve, config.periods_per_year)
+                    .ok_or_else(|| "too few bars for metrics".to_string())
+            })
+            .collect();
+
+        let mut trials = Vec::new();
+        for (params, result) in sets.iter().zip(results) {
+            match result {
+                Ok(metrics) => trials.push((params, metrics)),
+                Err(e) => eprintln!(
+                    "skipped {}: {e}",
+                    swept_values(&config.sweep, params).join(" ")
+                ),
+            }
+        }
+        if trials.is_empty() {
+            return Err("every parameter combination failed".into());
+        }
+
+        create_dir_all(&config.out)?;
+        write_summary(
+            File::create(config.out.join("summary.csv"))?,
+            &config.sweep,
+            &trials,
+        )?;
+        Ok(())
+    }
 }
 
 fn main() -> ExitCode {
