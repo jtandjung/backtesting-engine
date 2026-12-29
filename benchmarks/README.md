@@ -4,22 +4,22 @@ Each runner reproduces the engine's SMA crossover in another library and writes
 `results/<library>/trades.csv` and `equity.csv` in the engine's format.
 `compare.py` diffs them against the engine's run in `results/rust`.
 
-The runners take the same arguments as the engine (`--tickers`, `--data`,
-`--out`, `--starting-cash`, `--commission-rate`, `--slippage-rate`, then the
-`sma` subcommand with `--fast`/`--slow`), with the same defaults. So one argument
-list drives every program:
+The engine runs from a TOML config (`--config`, flags override it); the runners
+take command-line arguments (`--tickers`, `--data`, `--out`, `--starting-cash`,
+`--commission-rate`, `--slippage-rate`, then the `sma` subcommand with
+`--fast`/`--slow`) with the engine's defaults. `configs/sma_aapl.toml` is AAPL
+with SMA 50/100, so this compares all four:
 
 ```bash
+cargo run --release -- --config configs/sma_aapl.toml --out results/rust
 ARGS="--tickers AAPL sma --fast 50 --slow 100"
-cargo run --release -- --out results/rust $ARGS
 uv run benchmarks/run_backtesting.py $ARGS
 uv run benchmarks/run_vectorbt.py    $ARGS
 uv run benchmarks/run_nautilus.py    $ARGS
 uv run benchmarks/compare.py results/rust results/backtesting_py results/vectorbt results/nautilus
 ```
 
-`--out` defaults to `results` for the engine and `results/<library>` for each
-runner, which is why only the engine's command sets it. `--tickers` defaults to
+`--out` defaults to `results/<library>` for each runner. `--tickers` defaults to
 every CSV in `--data`. Several tickers share one cash pool with equal weights;
 only the Nautilus runner supports that (backtesting.py is single-asset, and
 vectorbt's shared-cash sizing is mark-to-market, not closed-trade equity).
@@ -30,9 +30,9 @@ uv run benchmarks/sweep.py                                  # every ticker in da
 uv run benchmarks/sweep.py --tickers AAPL,F --pairs 10/30,50/200 --cases none,commission
 uv run benchmarks/sweep.py --portfolios AAPL+MSFT,SPY+TLT+GLD   # shared-cash portfolios
 ```
-For each ticker × SMA pair × cost case it runs the engine's release binary and
-every library that supports the case (all in one Python process), compares them
-with `compare.py`, and prints one line per case plus a summary. Cost cases:
+For each ticker × SMA pair × cost case it writes a TOML config, runs the
+engine's release binary on it, runs every library that supports the case (all in
+one Python process), compares them with `compare.py`, and prints one line per case plus a summary. Cost cases:
 `none`, `commission` (0.1%), `costs` (0.1% commission + 0.05% slippage, vectorbt
 only). With `--portfolios`, each `+`-joined group is one shared-cash backtest and
 only multi-ticker runners (Nautilus) take part. Failing cases keep their folders

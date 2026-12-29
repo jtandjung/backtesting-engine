@@ -46,19 +46,28 @@ pub fn load_csv(path: impl AsRef<Path>) -> Result<Vec<Bar>, Box<dyn std::error::
     Ok(data)
 }
 
-pub type AlignedData = BTreeMap<DateTime<Utc>, BTreeMap<String, Bar>>;
+#[derive(Debug)]
+pub struct AlignedData {
+    pub tickers: Vec<String>,
+    pub dated_data: BTreeMap<DateTime<Utc>, BTreeMap<String, Bar>>,
+}
 
 pub fn align(data: BTreeMap<String, Vec<Bar>>) -> AlignedData {
-    let mut aligned: AlignedData = BTreeMap::new();
+    let mut dated_data: BTreeMap<DateTime<Utc>, BTreeMap<String, Bar>> = BTreeMap::new();
+    let mut tickers = Vec::new();
     for (ticker, bars) in data {
         for bar in bars {
-            aligned
+            dated_data
                 .entry(bar.ts)
                 .or_default()
                 .insert(ticker.clone(), bar);
         }
+        tickers.push(ticker);
     }
-    aligned
+    AlignedData {
+        tickers,
+        dated_data,
+    }
 }
 
 pub fn load_tickers(
@@ -178,13 +187,13 @@ mod tests {
         ]);
         let aligned = align(data);
 
-        let days: Vec<DateTime<Utc>> = aligned.keys().copied().collect();
+        let days: Vec<DateTime<Utc>> = aligned.dated_data.keys().copied().collect();
         assert_eq!(days, vec![ts(JAN_2), ts(JAN_3), ts(JAN_4)]);
 
-        assert_eq!(aligned[&ts(JAN_2)].len(), 2);
-        assert_eq!(aligned[&ts(JAN_4)].len(), 2);
+        assert_eq!(aligned.dated_data[&ts(JAN_2)].len(), 2);
+        assert_eq!(aligned.dated_data[&ts(JAN_4)].len(), 2);
 
-        let jan_3 = &aligned[&ts(JAN_3)];
+        let jan_3 = &aligned.dated_data[&ts(JAN_3)];
         assert_eq!(jan_3.len(), 1);
         assert!(jan_3.contains_key("AAPL"));
         assert!(!jan_3.contains_key("MSFT"));
@@ -204,10 +213,10 @@ mod tests {
         ]);
         let aligned = align(data);
 
-        assert_eq!(aligned[&ts(JAN_2)]["AAPL"].close, 100.0);
-        assert_eq!(aligned[&ts(JAN_2)]["MSFT"].close, 200.0);
-        assert_eq!(aligned[&ts(JAN_3)]["AAPL"].close, 101.0);
-        assert_eq!(aligned[&ts(JAN_3)]["MSFT"].close, 201.0);
+        assert_eq!(aligned.dated_data[&ts(JAN_2)]["AAPL"].close, 100.0);
+        assert_eq!(aligned.dated_data[&ts(JAN_2)]["MSFT"].close, 200.0);
+        assert_eq!(aligned.dated_data[&ts(JAN_3)]["AAPL"].close, 101.0);
+        assert_eq!(aligned.dated_data[&ts(JAN_3)]["MSFT"].close, 201.0);
     }
 
     #[test]
@@ -225,10 +234,14 @@ mod tests {
         ]);
         let aligned = align(data);
 
-        assert_eq!(aligned.len(), 3);
-        assert!(aligned[&ts(JAN_2)].keys().eq(["AAPL"].iter()));
-        assert!(aligned[&ts(JAN_3)].keys().eq(["AAPL", "MSFT"].iter()));
-        assert!(aligned[&ts(JAN_4)].keys().eq(["MSFT"].iter()));
+        assert_eq!(aligned.dated_data.len(), 3);
+        assert!(aligned.dated_data[&ts(JAN_2)].keys().eq(["AAPL"].iter()));
+        assert!(
+            aligned.dated_data[&ts(JAN_3)]
+                .keys()
+                .eq(["AAPL", "MSFT"].iter())
+        );
+        assert!(aligned.dated_data[&ts(JAN_4)].keys().eq(["MSFT"].iter()));
     }
 
     #[test]
@@ -239,21 +252,38 @@ mod tests {
         )]);
         let aligned = align(data);
 
-        assert_eq!(aligned.len(), 3);
-        assert!(aligned.values().all(|bars| bars.len() == 1));
+        assert_eq!(aligned.dated_data.len(), 3);
+        assert!(aligned.dated_data.values().all(|bars| bars.len() == 1));
     }
 
     #[test]
     fn align_empty_input_gives_empty_output() {
-        assert!(align(BTreeMap::new()).is_empty());
+        let aligned = align(BTreeMap::new());
+        assert!(aligned.dated_data.is_empty());
+        assert!(aligned.tickers.is_empty());
+    }
+
+    #[test]
+    fn align_lists_every_ticker_sorted() {
+        // MSFT only has bars on later dates but is still listed.
+        let data = BTreeMap::from([
+            ("MSFT".to_string(), vec![bar(JAN_4, 200.0)]),
+            ("AAPL".to_string(), vec![bar(JAN_2, 100.0)]),
+        ]);
+        assert_eq!(align(data).tickers, ["AAPL", "MSFT"]);
     }
 
     #[test]
     fn load_tickers_aligns_fixture_files() {
         let data = load_tickers("tests/fixtures/two_tickers", &["A", "B"]).unwrap();
-        assert_eq!(data.len(), 13);
-        let both = data.values().filter(|bars| bars.len() == 2).count();
+        assert_eq!(data.dated_data.len(), 13);
+        let both = data
+            .dated_data
+            .values()
+            .filter(|bars| bars.len() == 2)
+            .count();
         assert_eq!(both, 12, "B is missing one bar");
+        assert_eq!(data.tickers, ["A", "B"]);
     }
 
     #[test]
@@ -317,6 +347,6 @@ mod tests {
         let tickers = list_tickers("tests/fixtures/two_tickers").unwrap();
         let names: Vec<&str> = tickers.iter().map(String::as_str).collect();
         let data = load_tickers("tests/fixtures/two_tickers", &names).unwrap();
-        assert_eq!(data.len(), 13);
+        assert_eq!(data.dated_data.len(), 13);
     }
 }

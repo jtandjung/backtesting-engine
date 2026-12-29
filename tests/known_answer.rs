@@ -1,6 +1,6 @@
 //! End-to-end: run the engine on small fixtures and assert the trade log and
 //! equity curve match a hand calculation bar by bar.
-//! - sma_crossover.csv: one ticker, weight 1.0, no costs
+//! - sma_crossover.csv: one ticker (equal weight = 1.0), no costs
 //! - two_tickers/{A,B}.csv: shared cash, a missing bar, closed-trade sizing,
 //!   with and without costs
 
@@ -10,8 +10,19 @@ use backtest_engine::{
     broker::{BrokerConfig, Side},
     data::load_tickers,
     engine::{BacktestResult, Engine},
-    strategy::{SMACrossover, Strategy},
+    strategies::sma_crossover::{Params, SMACrossover},
 };
+
+fn sma(weights: Option<BTreeMap<String, f64>>) -> Box<SMACrossover> {
+    Box::new(
+        SMACrossover::new(Params {
+            fast: 2,
+            slow: 3,
+            weights,
+        })
+        .unwrap(),
+    )
+}
 
 fn assert_curve(result: &BacktestResult, expected: &[f64], tolerance: f64) {
     assert_eq!(
@@ -59,16 +70,7 @@ fn single_ticker_match() {
         slippage_rate: 0.0,
     };
 
-    let mut weights = BTreeMap::new();
-    weights.insert("sma_crossover".to_string(), 1.0);
-
-    let mut strategies: BTreeMap<String, Box<dyn Strategy>> = BTreeMap::new();
-    strategies.insert(
-        "sma_crossover".to_string(),
-        Box::new(SMACrossover::new(2, 3)),
-    );
-
-    let result = Engine::new(config, data, strategies, weights).run();
+    let result = Engine::new(config, data, sma(None)).run();
 
     let expected = [
         1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1142.5, 1047.5, 857.5, 810.0, 810.0, 810.0,
@@ -85,7 +87,11 @@ fn single_ticker_match() {
     );
 }
 
-fn run_two_tickers(commission_rate: f64, slippage_rate: f64) -> BacktestResult {
+fn run_two_tickers(
+    commission_rate: f64,
+    slippage_rate: f64,
+    weights: Option<BTreeMap<String, f64>>,
+) -> BacktestResult {
     let tickers = ["A", "B"];
     let data = load_tickers("tests/fixtures/two_tickers", &tickers).unwrap();
 
@@ -95,19 +101,12 @@ fn run_two_tickers(commission_rate: f64, slippage_rate: f64) -> BacktestResult {
         slippage_rate,
     };
 
-    let mut weights = BTreeMap::new();
-    let mut strategies: BTreeMap<String, Box<dyn Strategy>> = BTreeMap::new();
-    for ticker in tickers {
-        weights.insert(ticker.to_string(), 0.5);
-        strategies.insert(ticker.to_string(), Box::new(SMACrossover::new(2, 3)));
-    }
-
-    Engine::new(config, data, strategies, weights).run()
+    Engine::new(config, data, sma(weights)).run()
 }
 
 #[test]
 fn two_tickers_no_costs_match() {
-    let result = run_two_tickers(0.0, 0.0);
+    let result = run_two_tickers(0.0, 0.0, None);
 
     let expected = [
         10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 11000.0, 10500.0, 9500.0, 11000.0,
@@ -127,7 +126,7 @@ fn two_tickers_no_costs_match() {
 
 #[test]
 fn two_tickers_with_costs_match() {
-    let result = run_two_tickers(0.001, 0.0005);
+    let result = run_two_tickers(0.001, 0.0005, None);
 
     let expected = [
         10000.0,
@@ -154,4 +153,13 @@ fn two_tickers_with_costs_match() {
             (13, "A", Side::Buy, 438, 12.5 * 1.0005),
         ],
     );
+}
+
+#[test]
+fn two_tickers_given_equal_weights_match_default() {
+    let given = BTreeMap::from([("A".to_string(), 0.5), ("B".to_string(), 0.5)]);
+    let default = run_two_tickers(0.0, 0.0, None);
+    let explicit = run_two_tickers(0.0, 0.0, Some(given));
+    assert_eq!(default.equity_curve, explicit.equity_curve);
+    assert_eq!(default.trades.len(), explicit.trades.len());
 }

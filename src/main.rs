@@ -1,99 +1,104 @@
-//! Binary entry point. Command-line entry point for now (TOML configs later).
+//! General runner: picks a strategy by name, loads data, runs the engine and
+//! writes results. It never needs to change when strategies are added.
 
-use std::{collections::BTreeMap, fs::File, fs::create_dir_all, path::PathBuf};
+use std::{
+    fs::{File, create_dir_all},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use backtest_engine::{
-    broker::BrokerConfig,
+    config::RunConfig,
     data::{list_tickers, load_tickers},
     engine::Engine,
     metrics::{write_equity, write_trades},
-    strategy::{SMACrossover, Strategy},
+    strategies,
 };
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about=None)]
 struct Args {
     /// Source data folder
-    #[arg(short, long, default_value = "data")]
-    data: PathBuf,
+    #[arg(short, long)]
+    data: Option<PathBuf>,
 
     /// Output folder
-    #[arg(short, long, default_value = "results")]
-    out: PathBuf,
+    #[arg(short, long)]
+    out: Option<PathBuf>,
 
-    /// Tickers to run backtest on
+    /// Tickers to run backtest on (defaults to every CSV in data folder)
     #[arg(short, long, value_delimiter = ',')]
-    tickers: Vec<String>,
+    tickers: Option<Vec<String>>,
 
-    #[arg(long, default_value_t = 10000.0)]
-    starting_cash: f64,
+    /// TOML config file (required)
+    #[arg(short, long)]
+    config: PathBuf,
 
-    #[arg(long, default_value_t = 0.0)]
-    commission_rate: f64,
+    /// Strategy name (same as file name in strategies folder)
+    #[arg(short, long)]
+    strategy: Option<String>,
 
-    #[arg(long, default_value_t = 0.0)]
-    slippage_rate: f64,
-
-    /// Backtesting strategy
-    #[command(subcommand)]
-    strategy: StrategySubcommand,
+    /// Strategy parameters as key=value, e.g. --param fast=20 slow=50
+    #[arg(short, long, num_args = 1..)]
+    param: Vec<String>,
 }
 
-#[derive(Subcommand, Debug)]
-enum StrategySubcommand {
-    /// SMA crossover strategy
-    Sma {
-        #[arg(short, long, default_value_t = 30)]
-        fast: usize,
-
-        #[arg(short, long, default_value_t = 90)]
-        slow: usize,
-    },
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let mut config = RunConfig::from_file(&args.config)?;
 
-    let make_strategy = || -> Box<dyn Strategy> {
-        match &args.strategy {
-            StrategySubcommand::Sma { fast, slow } => Box::new(SMACrossover::new(*fast, *slow)),
-        }
-    };
-
-    let tickers = if args.tickers.is_empty() {
-        list_tickers(&args.data)?
-    } else {
-        args.tickers.clone()
-    };
-
-    let weight = 1.0 / tickers.len() as f64;
-
-    let mut weights_dict = BTreeMap::new();
-    let mut strategies_dict: BTreeMap<String, Box<dyn Strategy>> = BTreeMap::new();
-    for ticker in &tickers {
-        weights_dict.insert(ticker.clone(), weight);
-        strategies_dict.insert(ticker.clone(), make_strategy());
+    if let Some(strategy) = args.strategy {
+        config.strategy = strategy;
+    }
+    if let Some(tickers) = args.tickers {
+        config.tickers = Some(tickers);
+    }
+    if let Some(data) = args.data {
+        config.data = data;
+    }
+    if let Some(out) = args.out {
+        config.out = out;
+    }
+    for kv in &args.param {
+        config.set_param(kv)?;
     }
 
-    let names: Vec<&str> = tickers.iter().map(String::as_str).collect();
-    let data = load_tickers(&args.data, &names)?;
+    if config.strategy.is_empty() {
+        return Err(format!(
+            "{}: no `strategy` set (add it to the file or pass --strategy)",
+            args.config.display()
+        )
+        .into());
+    }
 
-    let config = BrokerConfig {
-        starting_cash: args.starting_cash,
-        commission_rate: args.commission_rate,
-        slippage_rate: args.slippage_rate,
+    let tickers = match &config.tickers {
+        Some(t) => t.clone(),
+        None => list_tickers(&config.data)?,
     };
 
-    let result = Engine::new(config, data, strategies_dict, weights_dict).run();
+    let strategy = strategies::build(&config.strategy, config.params.clone())?;
 
-    create_dir_all(&args.out)?;
+    let names: Vec<&str> = tickers.iter().map(String::as_str).collect();
+    let data = load_tickers(&config.data, &names)?;
+
+    let result = Engine::new(config.broker, data, strategy).run();
+
+    create_dir_all(&config.out)?;
     write_equity(
-        File::create(args.out.join("equity.csv"))?,
+        File::create(config.out.join("equity.csv"))?,
         &result.equity_curve,
     )?;
-    write_trades(File::create(args.out.join("trades.csv"))?, &result.trades)?;
+    write_trades(File::create(config.out.join("trades.csv"))?, &result.trades)?;
     Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -111,51 +116,69 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
-        let args = parse(&["sma"]).unwrap();
-        assert!(
-            args.tickers.is_empty(),
-            "no --tickers means all tickers in --data"
-        );
-        assert_eq!(args.data, PathBuf::from("data"));
-        assert_eq!(args.out, PathBuf::from("results"));
-        assert_eq!(args.starting_cash, 10000.0);
-        assert_eq!(args.commission_rate, 0.0);
-        assert_eq!(args.slippage_rate, 0.0);
+    fn config_is_required() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--strategy", "sma_crossover"]).is_err());
     }
 
     #[test]
-    fn comma_separated_tickers_and_strategy_flags() {
-        let args = parse(&[
+    fn only_config_leaves_everything_else_unset() {
+        let args = parse(&["--config", "configs/sma_aapl.toml"]).unwrap();
+        assert_eq!(args.config, PathBuf::from("configs/sma_aapl.toml"));
+        assert_eq!(args.strategy, None);
+        assert_eq!(args.tickers, None);
+        assert_eq!(args.data, None);
+        assert_eq!(args.out, None);
+        assert!(args.param.is_empty());
+    }
+
+    #[test]
+    fn every_flag_long_and_short() {
+        let long = parse(&[
+            "--config",
+            "c.toml",
+            "--strategy",
+            "s",
             "--tickers",
             "AAPL,SPY",
-            "--commission-rate",
-            "0.001",
-            "sma",
-            "--fast",
-            "20",
-            "--slow",
-            "50",
+            "--data",
+            "d",
+            "--out",
+            "o",
+            "--param",
+            "fast=20",
         ])
         .unwrap();
-        assert_eq!(args.tickers, ["AAPL", "SPY"]);
-        assert_eq!(args.commission_rate, 0.001);
-        let StrategySubcommand::Sma { fast, slow } = args.strategy;
-        assert_eq!((fast, slow), (20, 50));
+        let short = parse(&[
+            "-c", "c.toml", "-s", "s", "-t", "AAPL,SPY", "-d", "d", "-o", "o", "-p", "fast=20",
+        ])
+        .unwrap();
+        for args in [long, short] {
+            assert_eq!(args.config, PathBuf::from("c.toml"));
+            assert_eq!(args.strategy.as_deref(), Some("s"));
+            assert_eq!(
+                args.tickers,
+                Some(vec!["AAPL".to_string(), "SPY".to_string()])
+            );
+            assert_eq!(args.data, Some(PathBuf::from("d")));
+            assert_eq!(args.out, Some(PathBuf::from("o")));
+            assert_eq!(args.param, ["fast=20"]);
+        }
     }
 
     #[test]
-    fn strategy_is_required() {
-        assert!(parse(&["--tickers", "AAPL"]).is_err());
+    fn param_takes_several_values_until_the_next_flag() {
+        let args = parse(&[
+            "-c", "c.toml", "--param", "fast=20", "slow=50", "--out", "o",
+        ])
+        .unwrap();
+        assert_eq!(args.param, ["fast=20", "slow=50"]);
+        assert_eq!(args.out, Some(PathBuf::from("o")));
     }
 
     #[test]
-    fn strategy_flags_must_follow_the_subcommand() {
-        assert!(parse(&["--fast", "20", "sma"]).is_err());
-    }
-
-    #[test]
-    fn bad_number_is_an_error() {
-        assert!(parse(&["--starting-cash", "lots", "sma"]).is_err());
+    fn repeated_param_flags_add_up() {
+        let args = parse(&["-c", "c.toml", "--param", "fast=20", "--param", "slow=50"]).unwrap();
+        assert_eq!(args.param, ["fast=20", "slow=50"]);
     }
 }

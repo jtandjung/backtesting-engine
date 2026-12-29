@@ -1,0 +1,13 @@
+strategy = "sma_crossover"
+tickers = ["AAPL", "MSFT", "SPY"]
+out = "results/sma_portfolio"
+
+[broker]
+starting_cash = 10000
+commission_rate = 0.001
+slippage_rate = 0.0005
+
+[params]
+fast = 20
+slow = 50
+weights = { AAPL = 0.4, MSFT = 0.4, SPY = 0.2 }

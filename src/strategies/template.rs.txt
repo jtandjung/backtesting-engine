@@ -1,0 +1,82 @@
+//! Copy to src/strategies/<name>.rs, then add to strategies/mod.rs:
+//!   pub mod <name>;
+//!   "<name>" => Ok(Box::new(<name>::MyStrategy::new(parse(params)?)?)),
+
+use serde::Deserialize;
+
+use super::indicators::Indicator;
+use super::{Action, Context, Strategy};
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Params {
+    pub weights: Option<BTreeMap<String, f64>>,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params { weights: None }
+    }
+}
+
+struct TickerState {}
+
+impl TickerState {
+    fn new() -> Self {
+        Self {}
+    }
+}
+
+pub struct MyStrategy {
+    params: Params,
+    weights: BTreeMap<String, f64>,
+    state: BTreeMap<String, TickerState>,
+}
+
+impl MyStrategy {
+    pub fn new(p: Params) -> Result<Self, String> {
+        Ok(Self {
+            params: p,
+            weights: BTreeMap::new(),
+            state: BTreeMap::new(),
+        })
+    }
+}
+
+impl Strategy for MyStrategy {
+    fn on_start(&mut self, tickers: &[String]) {
+        match &self.params.weights {
+            None => {
+                let w = 1.0 / tickers.len() as f64;
+                for t in tickers {
+                    self.weights.insert(t.clone(), w);
+                }
+            }
+            Some(map) => {
+                for t in tickers {
+                    match map.get(t) {
+                        Some(&w) => {
+                            self.weights.insert(t.clone(), w);
+                        }
+                        None => panic!("no weight given for {t}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_bars(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        for (ticker, bar) in ctx.bars {
+            let state = self
+                .state
+                .entry(ticker.clone())
+                .or_insert_with(TickerState::new);
+
+            // update indicators, `let ... else { continue; }` while warming up
+
+            // actions.push(Action::Buy { ticker: ticker.clone(), weight: self.weights[ticker] });
+            // actions.push(Action::Sell { ticker: ticker.clone(), frac: 1.0 });
+        }
+    }
+}

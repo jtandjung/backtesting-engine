@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::data::Bar;
 
@@ -15,11 +15,22 @@ pub enum Side {
     Sell,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct BrokerConfig {
     pub starting_cash: f64,
     pub commission_rate: f64,
     pub slippage_rate: f64,
+}
+
+impl Default for BrokerConfig {
+    fn default() -> Self {
+        Self {
+            starting_cash: 10000.0,
+            commission_rate: 0.0,
+            slippage_rate: 0.0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +163,10 @@ impl Broker {
                     .expect("Held ticker has no previous known price");
         }
         total
+    }
+
+    pub fn check_cash(&self) -> f64 {
+        self.current_cash
     }
 
     pub fn submit_order(
@@ -959,6 +974,48 @@ mod tests {
         assert_eq!(
             order,
             [("A", Side::Buy), ("A", Side::Sell), ("B", Side::Buy)]
+        );
+    }
+
+    // ---- config ----
+
+    fn config(text: &str) -> Result<BrokerConfig, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    #[test]
+    fn config_reads_every_field() {
+        let c = config("starting_cash = 5000\ncommission_rate = 0.001\nslippage_rate = 0.0005")
+            .unwrap();
+        assert_eq!(c.starting_cash, 5000.0);
+        assert_eq!(c.commission_rate, 0.001);
+        assert_eq!(c.slippage_rate, 0.0005);
+    }
+
+    #[test]
+    fn config_missing_fields_use_defaults() {
+        let c = config("commission_rate = 0.001").unwrap();
+        assert_eq!(c.starting_cash, 10000.0);
+        assert_eq!(c.commission_rate, 0.001);
+        assert_eq!(c.slippage_rate, 0.0);
+    }
+
+    #[test]
+    fn config_empty_is_the_default() {
+        let c = config("").unwrap();
+        let d = BrokerConfig::default();
+        assert_eq!(
+            (c.starting_cash, c.commission_rate, c.slippage_rate),
+            (d.starting_cash, d.commission_rate, d.slippage_rate)
+        );
+    }
+
+    #[test]
+    fn config_unknown_field_is_an_error() {
+        let e = config("comission_rate = 0.001").unwrap_err();
+        assert!(
+            e.to_string().contains("unknown field `comission_rate`"),
+            "{e}"
         );
     }
 }

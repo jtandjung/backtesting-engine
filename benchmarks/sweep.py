@@ -26,6 +26,7 @@ Exits with status 1 if any case fails.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -76,14 +77,23 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_engine(case: Case, data: Path, out: Path) -> None:
-    cmd = [
-        str(ENGINE), "--data", str(data), "--out", str(out), "--tickers", ",".join(case.tickers),
-        "--starting-cash", str(case.starting_cash),
-        "--commission-rate", str(case.commission_rate),
-        "--slippage-rate", str(case.slippage_rate),
-        "sma", "--fast", str(case.fast), "--slow", str(case.slow),
-    ]
-    done = subprocess.run(cmd, capture_output=True, text=True)
+    """Writes the case as a TOML run config next to its results and runs the engine on it."""
+    out.mkdir(parents=True, exist_ok=True)
+    config = out / "run.toml"
+    config.write_text(
+        f"strategy = \"sma_crossover\"\n"
+        f"tickers = {json.dumps(list(case.tickers))}\n"
+        f"data = {json.dumps(str(data))}\n"
+        f"out = {json.dumps(str(out))}\n"
+        f"\n[broker]\n"
+        f"starting_cash = {case.starting_cash!r}\n"
+        f"commission_rate = {case.commission_rate!r}\n"
+        f"slippage_rate = {case.slippage_rate!r}\n"
+        f"\n[params]\n"
+        f"fast = {case.fast}\n"
+        f"slow = {case.slow}\n"
+    )
+    done = subprocess.run([str(ENGINE), "--config", str(config)], capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"engine failed: {done.stderr.strip()}")
 

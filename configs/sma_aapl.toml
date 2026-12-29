@@ -1,0 +1,7 @@
+strategy = "sma_crossover"
+tickers = ["AAPL"]
+out = "results/sma_aapl"
+
+[params]
+fast = 50
+slow = 100
