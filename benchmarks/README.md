@@ -98,17 +98,20 @@ and vectorbt match the engine, then times. backtesting.py loops over the runs;
 vectorbt runs them as 484 columns of one call (its intended use, single thread,
 Numba warmed up). Every program builds the full equity curve of every run.
 
-Results on an 8-thread laptop (WSL2), medians, data already loaded unless noted:
+Results on a 4-core / 8-thread laptop (i7-1185G7, WSL2), medians of three
+`speed.py` runs and `cargo bench`, data already loaded unless noted:
 
 | | one backtest | 484-run sweep |
 |---|---|---|
-| backtesting.py | ~50–75 ms | ~25 s |
-| vectorbt | ~55–80 ms (mostly pandas overhead) | ~0.7 s (simulation ~0.35 s, wrapping equity curves into pandas the rest) |
-| engine, 1 thread | 0.39 ms | 0.19 s |
-| engine, all cores | – | 0.07 s |
-| engine binary end to end (start, load, run, summary.csv) | – | 0.22 s (1 thread), 0.07 s (all cores) |
+| backtesting.py | ~38 ms | ~18 s |
+| vectorbt | ~32 ms (mostly pandas overhead) | ~0.46 s |
+| engine, 1 thread | 0.34 ms | 0.16 s |
+| engine, all cores | – | 0.077 s |
+| engine binary end to end (start, load, run, summary.csv) | – | 0.17 s (1 thread), 0.08 s (all cores) |
 
-Loading AAPL: engine 5 ms, pandas 3 ms. The engine's loader parses into `Bar`s
-and aligns dates, so it isn't the bottleneck; parquet is a later option.
-Sweep speedup on 8 threads is ~3–4× (4 physical cores plus hyperthreads; each
-run is short, so thread start-up and memory bandwidth limit it).
+Runs agree within ~5% on a quiet machine; under background load everything
+was 25–40% slower, but the ratios held roughly. vectorbt's sweep is about half
+Numba simulation and half wrapping 484 equity curves into pandas. Loading
+AAPL: engine 3.3 ms, pandas 1.7 ms. The 8-thread sweep speedup is only ~2×:
+4 physical cores, and each run is short (0.34 ms), so scheduling overhead and
+memory bandwidth limit it.

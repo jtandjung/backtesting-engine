@@ -3,8 +3,8 @@
 Event-driven, bar-at-a-time backtester in Rust for stocks you choose. Several
 tickers can share one cash pool, and parameter sweeps run in parallel. Trade
 logs and equity curves are checked against backtesting.py, vectorbt and
-NautilusTrader; a 484-run sweep takes 0.07 s (vectorbt ~0.7 s, backtesting.py
-~25 s). See [benchmarks/README.md](benchmarks/README.md).
+NautilusTrader; a 484-run sweep takes 0.08 s (vectorbt ~0.46 s, backtesting.py
+~18 s). See [benchmarks/README.md](benchmarks/README.md).
 
 ## Quick start
     uv run analysis/fetch_data.py AAPL MSFT          # daily bars into data/
@@ -126,6 +126,15 @@ volatility is the sample std of per-bar returns × √`periods_per_year`; Sharpe
 uses a risk-free rate of 0 (NaN if equity never moves); max drawdown is the
 largest fall from a peak.
 
+## Plotting
+    uv run analysis/plot_results.py results/sma_aapl          # → plot.html
+    uv run analysis/plot_results.py results/sma_sweep         # → sweep.html
+
+A single run gives price with buy/sell fills per ticker, the equity curve and
+drawdown on one time axis. A sweep gives a heatmap of `--metric` (default
+`sharpe`) over two swept parameters, best cell outlined. `--show` opens it in
+the browser.
+
 ## Layout
     src/
       main.rs        general runner: config + flags → strategy → engine → files
@@ -141,4 +150,4 @@ largest fall from a peak.
     benches/         criterion speed benchmark (cargo bench)
     benchmarks/      runners for backtesting.py, vectorbt, Nautilus; compare.py;
                      sweep.py (correctness); speed.py (speed)
-    analysis/        fetch_data.py (plot_results.py not written yet)
+    analysis/        fetch_data.py, plot_results.py
